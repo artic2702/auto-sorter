@@ -37,10 +37,12 @@ def _setup_mock_library(folder: Path, num_photos: int = 5, num_persons: int = 2)
                 thumb_path=str(data_dir / f"thumb_{i}.jpg"),
                 status="processed",
             )
-            # Add a face for the image
             face_id = db.insert_face(
                 img_id,
-                10, 10, 50, 50,
+                10,
+                10,
+                50,
+                50,
                 0.95,
                 landmarks="[]",
                 quality=0.9,
@@ -63,24 +65,18 @@ def test_photo_folder_switch_updates_data_folder_and_labels(tmp_path):
 
     window = MainWindow()
 
-    # Select Folder A
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_a)):
         window._pick_photo_folder()
 
     assert window._photo_folder == folder_a
     assert window._data_folder == folder_a / ".autosorter"
-    assert window._photo_path_label.text() == str(folder_a)
-    assert window._data_path_label.text() == str(folder_a / ".autosorter")
+    assert window._topbar_scan_btn.text() == "Start scan"
 
-    # Select Folder B (simulating user picking a second folder)
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_b)):
         window._pick_photo_folder()
 
-    # Crucial assertion: _data_folder must follow folder B!
     assert window._photo_folder == folder_b
     assert window._data_folder == folder_b / ".autosorter"
-    assert window._photo_path_label.text() == str(folder_b)
-    assert window._data_path_label.text() == str(folder_b / ".autosorter")
     window.close()
     app.processEvents()
 
@@ -97,26 +93,23 @@ def test_custom_data_folder_preserved_when_switching_photos(tmp_path):
 
     window = MainWindow()
 
-    # Pick custom data folder
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(custom_data)):
         window._pick_data_folder()
 
     assert window._custom_data_folder is True
     assert window._data_folder == custom_data
 
-    # Pick photo folder A
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_a)):
         window._pick_photo_folder()
 
     assert window._photo_folder == folder_a
-    assert window._data_folder == custom_data  # Should stay custom
+    assert window._data_folder == custom_data
 
-    # Pick photo folder B
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_b)):
         window._pick_photo_folder()
 
     assert window._photo_folder == folder_b
-    assert window._data_folder == custom_data  # Still stays custom
+    assert window._data_folder == custom_data
     window.close()
     app.processEvents()
 
@@ -127,30 +120,24 @@ def test_switching_from_populated_to_empty_folder_clears_views(tmp_path):
     folder_a = tmp_path / "photos_a"
     _setup_mock_library(folder_a, num_photos=4, num_persons=2)
     folder_b = tmp_path / "photos_b"
-    folder_b.mkdir()  # empty, no database
+    folder_b.mkdir()
 
     window = MainWindow()
     window.show()
 
-    # Select populated Folder A
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_a)):
         window._pick_photo_folder()
 
-    assert window._photo_grid.isVisible() is True
-    assert window._people_container.isVisible() is True
-    assert window._albums_container.isVisible() is True
-    assert "photos" in window._library_label.text()
+    assert window.library_state["total"] == 4
+    assert window.library_state["persons"] == 2
+    assert "4 photos" in window._status_pill.text()
 
-    # Switch to empty Folder B
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_b)):
         window._pick_photo_folder()
 
-    # Views must be hidden / cleared
-    assert window._photo_grid.isVisible() is False
-    assert window._people_container.isVisible() is False
-    assert window._albums_container.isVisible() is False
-    assert window._library_label.isVisible() is False
-    assert window._start_btn.text() == "▶  Start"
+    assert window.library_state == {}
+    assert window._topbar_scan_btn.text() == "Start scan"
+    assert window._status_pill.text() == "Ready to scan"
     window.close()
     app.processEvents()
 
@@ -166,21 +153,18 @@ def test_switching_between_two_populated_folders_updates_panels(tmp_path):
 
     window = MainWindow()
 
-    # Select Folder A
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_a)):
         window._pick_photo_folder()
 
-    assert "3 people" in window._library_label.text()
-    assert window._people_panel._data_folder == folder_a / ".autosorter"
-    assert window._albums_panel._data_folder == folder_a / ".autosorter"
+    assert window.library_state["total"] == 10
+    assert window.library_state["persons"] == 3
+    assert window.collections_store.store_path == folder_a / ".autosorter" / "collections.json"
 
-    # Select Folder B
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_b)):
         window._pick_photo_folder()
 
-    # Summary and panels must reflect Folder B!
-    assert "1 people" in window._library_label.text()
-    assert window._people_panel._data_folder == folder_b / ".autosorter"
-    assert window._albums_panel._data_folder == folder_b / ".autosorter"
+    assert window.library_state["total"] == 4
+    assert window.library_state["persons"] == 1
+    assert window.collections_store.store_path == folder_b / ".autosorter" / "collections.json"
     window.close()
     app.processEvents()
