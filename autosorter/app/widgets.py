@@ -52,10 +52,10 @@ class StatCard(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setMinimumHeight(84)
+        self.setMinimumHeight(72)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
+        root.setContentsMargins(14, 10, 14, 10)
         root.setSpacing(12)
 
         self._icon_badge = QLabel()

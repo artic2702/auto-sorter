@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -226,8 +227,8 @@ class DashboardPage(QWidget):
 
         body = QWidget()
         self._body_layout = QVBoxLayout(body)
-        self._body_layout.setContentsMargins(24, 20, 24, 24)
-        self._body_layout.setSpacing(16)
+        self._body_layout.setContentsMargins(24, 16, 24, 20)
+        self._body_layout.setSpacing(12)
         scroll.setWidget(body)
 
         # Page Header
@@ -271,32 +272,36 @@ class DashboardPage(QWidget):
 
         # 4. Quick Actions Row
         qa_card = GlassCard("glass")
-        qa_layout = QHBoxLayout(qa_card)
-        qa_layout.setContentsMargins(16, 12, 16, 12)
-        qa_layout.setSpacing(10)
+        qa_outer = QHBoxLayout(qa_card)
+        qa_outer.setContentsMargins(16, 10, 16, 10)
+        qa_outer.setSpacing(10)
 
         qa_label = QLabel("Quick actions")
         qa_label.setProperty("role", "sectionTitle")
-        qa_layout.addWidget(qa_label)
-        qa_layout.addSpacing(8)
+        qa_outer.addWidget(qa_label)
+        qa_outer.addSpacing(4)
 
-        self._qa_review_btn = QPushButton("Review new people")
+        self._qa_review_btn = QPushButton("Review people")
+        self._qa_review_btn.setToolTip("Review and organize discovered people")
         self._qa_review_btn.clicked.connect(lambda: self.navigate_requested.emit("people"))
-        qa_layout.addWidget(self._qa_review_btn)
+        qa_outer.addWidget(self._qa_review_btn)
 
-        self._qa_similar_btn = QPushButton("Find similar photos")
+        self._qa_similar_btn = QPushButton("Find similar")
+        self._qa_similar_btn.setToolTip("Find matching faces across your library")
         self._qa_similar_btn.clicked.connect(lambda: self.navigate_requested.emit("similar"))
-        qa_layout.addWidget(self._qa_similar_btn)
+        qa_outer.addWidget(self._qa_similar_btn)
 
         self._qa_album_btn = QPushButton("Create album")
+        self._qa_album_btn.setToolTip("Create a custom album or browse smart albums")
         self._qa_album_btn.clicked.connect(lambda: self.navigate_requested.emit("albums"))
-        qa_layout.addWidget(self._qa_album_btn)
+        qa_outer.addWidget(self._qa_album_btn)
 
         self._qa_export_btn = QPushButton("Export")
+        self._qa_export_btn.setToolTip("Export organized folders to disk")
         self._qa_export_btn.clicked.connect(lambda: self.navigate_requested.emit("export"))
-        qa_layout.addWidget(self._qa_export_btn)
+        qa_outer.addWidget(self._qa_export_btn)
 
-        qa_layout.addStretch(1)
+        qa_outer.addStretch(1)
         self._body_layout.addWidget(qa_card)
 
         # 5. People Strip
@@ -310,7 +315,7 @@ class DashboardPage(QWidget):
     def _build_hero_card(self) -> None:
         self._hero_card = GlassCard("hero")
         hero_layout = QHBoxLayout(self._hero_card)
-        hero_layout.setContentsMargins(24, 20, 24, 20)
+        hero_layout.setContentsMargins(20, 16, 20, 16)
         hero_layout.setSpacing(16)
 
         self._hero_icon_box = QLabel()
@@ -323,6 +328,8 @@ class DashboardPage(QWidget):
 
         self._hero_title = QLabel("Choose a photo folder to get started")
         self._hero_title.setProperty("role", "pageTitle")
+        self._hero_title.setWordWrap(True)
+        self._hero_title.setMinimumWidth(0)
         text_col.addWidget(self._hero_title)
 
         self._hero_subtitle = QLabel(
@@ -330,10 +337,13 @@ class DashboardPage(QWidget):
         )
         self._hero_subtitle.setProperty("role", "secondary")
         self._hero_subtitle.setWordWrap(True)
+        self._hero_subtitle.setMinimumWidth(0)
         text_col.addWidget(self._hero_subtitle)
 
         self._hero_path_label = QLabel("")
         self._hero_path_label.setProperty("role", "caption")
+        self._hero_path_label.setWordWrap(True)
+        self._hero_path_label.setMinimumWidth(0)
         self._hero_path_label.setVisible(False)
         text_col.addWidget(self._hero_path_label)
 
@@ -415,6 +425,8 @@ class DashboardPage(QWidget):
         self._people_scroll.setWidgetResizable(True)
         self._people_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._people_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._people_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._people_scroll.setMinimumWidth(0)
         self._people_scroll.setFixedHeight(144)
 
         self._people_row_host = QWidget()
@@ -457,6 +469,8 @@ class DashboardPage(QWidget):
         self._recent_scroll.setWidgetResizable(True)
         self._recent_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._recent_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._recent_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._recent_scroll.setMinimumWidth(0)
         self._recent_scroll.setFixedHeight(_RECENT_THUMB_SIZE + 22)
 
         self._recent_row_host = QWidget()

@@ -20,7 +20,7 @@ import sys
 from typing import Optional
 
 from PySide6.QtCore import QObject, QSettings, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PySide6.QtWidgets import QApplication, QWidget
 
 
@@ -38,7 +38,7 @@ RADIUS_SM = 8
 RADIUS_MD = 12
 RADIUS_LG = 16
 
-FONT_FAMILY_PRIMARY = "Segoe UI Variable, Segoe UI, Arial, sans-serif"
+FONT_FAMILY_PRIMARY = '"Segoe UI Variable Text", "Segoe UI", Arial, sans-serif'
 FONT_SIZE_DISPLAY = 24
 FONT_SIZE_PAGE_TITLE = 20
 FONT_SIZE_SECTION_TITLE = 15
@@ -861,9 +861,13 @@ class ThemeManager(QObject):
                 except Exception:
                     pass
 
-            font = QFont("Segoe UI Variable")
-            if not font.exactMatch():
-                font = QFont("Segoe UI")
+            families = set(QFontDatabase.families())
+            chosen_family = (
+                "Segoe UI Variable Text"
+                if "Segoe UI Variable Text" in families
+                else "Segoe UI"
+            )
+            font = QFont(chosen_family)
             font.setPointSize(10)
             app.setFont(font)
 
