@@ -1,8 +1,11 @@
 """
-Reusable glassy UI primitives for Auto-Sorter.
+Quiet, native UI primitives for Auto-Sorter.
 
-All components avoid QGraphicsBlurEffect and per-frame shadow effects so
-CPU and RAM stay low on 4 GB integrated-graphics PCs.
+Includes:
+- ElidedLabel: DPI-safe elided single-line label (never clips or pushes width)
+- AvatarLabel: circular face thumbnail with flat neutral initials fallback
+- EmptyStateWidget: borderless centered empty state with one line + one action
+- ToastBanner: quiet non-blocking notification with optional Undo
 """
 
 from __future__ import annotations
@@ -10,13 +13,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QPainter, QPainterPath, QPixmap, QPixmapCache
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -25,213 +29,89 @@ from autosorter.app.icons import get_icon_pixmap
 from autosorter.app.theme import ThemeTokens, get_theme_manager
 
 
-class GlassCard(QFrame):
-    """Translucent layered card styled purely via QSS properties."""
+def _initials_for_name(name: str) -> str:
+    parts = [p for p in name.strip().split() if p]
+    if not parts:
+        return "?"
+    if len(parts) == 1:
+        return parts[0][:2].upper()
+    return (parts[0][0] + parts[-1][0]).upper()
 
-    def __init__(self, card_role: str = "glass", parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self.setProperty("card", card_role)
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
-
-class StatCard(QFrame):
-    """Compact clickable dashboard metric card with keyboard support."""
-
-    clicked = Signal()
+class ElidedLabel(QLabel):
+    """Single-line label that elides automatically without forcing layout overflow."""
 
     def __init__(
         self,
-        icon_name: str,
-        label: str,
-        value: str = "0",
+        text: str = "",
+        mode: Qt.TextElideMode = Qt.TextElideMode.ElideRight,
         parent: Optional[QWidget] = None,
     ) -> None:
-        super().__init__(parent)
-        self._icon_name = icon_name
-        self.setProperty("card", "stat")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setMinimumHeight(72)
+        super().__init__(text, parent)
+        self._full_text = text
+        self._elide_mode = mode
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(24)
 
-        root = QHBoxLayout(self)
-        root.setContentsMargins(14, 10, 14, 10)
-        root.setSpacing(12)
+    def setText(self, text: str) -> None:
+        self._full_text = text or ""
+        self._update_elided()
 
-        self._icon_badge = QLabel()
-        self._icon_badge.setFixedSize(40, 40)
-        self._icon_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._icon_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        root.addWidget(self._icon_badge)
+    def fullText(self) -> str:
+        return self._full_text
 
-        text_col = QVBoxLayout()
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(2)
+    def minimumSizeHint(self) -> QSize:
+        h = self.fontMetrics().height()
+        return QSize(24, h)
 
-        self._value_label = QLabel(value)
-        self._value_label.setProperty("role", "pageTitle")
-        self._value_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        text_col.addWidget(self._value_label)
+    def sizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        return QSize(min(360, fm.horizontalAdvance(self._full_text)), fm.height())
 
-        self._title_label = QLabel(label)
-        self._title_label.setProperty("role", "caption")
-        self._title_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        text_col.addWidget(self._title_label)
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_elided()
 
-        root.addLayout(text_col, stretch=1)
-
-        tm = get_theme_manager()
-        tm.theme_changed.connect(self.apply_theme)
-        self.apply_theme(tm.tokens)
-
-    def set_value(self, value: str) -> None:
-        self._value_label.setText(value)
-
-    def apply_theme(self, tokens: ThemeTokens) -> None:
-        self._icon_badge.setStyleSheet(
-            f"background-color: {tokens.accent_soft}; "
-            f"border: 1px solid {tokens.accent_border}; "
-            "border-radius: 10px;"
-        )
-        self._icon_badge.setPixmap(get_icon_pixmap(self._icon_name, 20, tokens.accent))
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
-            self.clicked.emit()
-        super().mouseReleaseEvent(event)
-
-    def keyPressEvent(self, event) -> None:
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
-            self.clicked.emit()
-            return
-        super().keyPressEvent(event)
-
-
-class StageStepper(QWidget):
-    """4-stage horizontal stepper for pipeline progress (Scan, Detect, Recognize, Group)."""
-
-    STAGES = ("Scan", "Detect", "Recognize", "Group")
-
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self._active_stage = 0  # 1..4 when running
-        self._dots: list[QLabel] = []
-        self._names: list[QLabel] = []
-        self._lines: list[QFrame] = []
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 4, 0, 4)
-        layout.setSpacing(8)
-
-        for idx, name in enumerate(self.STAGES, start=1):
-            step_box = QHBoxLayout()
-            step_box.setSpacing(6)
-
-            dot = QLabel(str(idx))
-            dot.setFixedSize(22, 22)
-            dot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            step_box.addWidget(dot)
-
-            lbl = QLabel(name)
-            step_box.addWidget(lbl)
-
-            self._dots.append(dot)
-            self._names.append(lbl)
-            layout.addLayout(step_box)
-
-            if idx < len(self.STAGES):
-                line = QFrame()
-                line.setFixedHeight(2)
-                line.setMinimumWidth(18)
-                self._lines.append(line)
-                layout.addWidget(line, stretch=1)
-
-        tm = get_theme_manager()
-        tm.theme_changed.connect(self._refresh_styles)
-        self._refresh_styles(tm.tokens)
-
-    def set_stage(self, stage_num: int) -> None:
-        self._active_stage = max(0, min(len(self.STAGES) + 1, stage_num))
-        self._refresh_styles(get_theme_manager().tokens)
-
-    def _refresh_styles(self, t: ThemeTokens) -> None:
-        for i, (dot, lbl) in enumerate(zip(self._dots, self._names), start=1):
-            if i < self._active_stage:
-                # Done
-                dot.setText("✓")
-                dot.setStyleSheet(
-                    f"background-color: {t.success_soft}; color: {t.success}; "
-                    f"border: 1px solid {t.success}; border-radius: 11px; "
-                    "font-size: 11px; font-weight: 700;"
-                )
-                lbl.setStyleSheet(f"color: {t.text_primary}; font-size: 12px; font-weight: 600;")
-            elif i == self._active_stage:
-                # Active
-                dot.setText(str(i))
-                dot.setStyleSheet(
-                    f"background-color: {t.accent}; color: {t.text_on_accent}; "
-                    f"border: 1px solid {t.accent}; border-radius: 11px; "
-                    "font-size: 11px; font-weight: 700;"
-                )
-                lbl.setStyleSheet(f"color: {t.text_primary}; font-size: 12px; font-weight: 700;")
-            else:
-                # Pending
-                dot.setText(str(i))
-                dot.setStyleSheet(
-                    f"background-color: {t.bg_subtle}; color: {t.text_muted}; "
-                    f"border: 1px solid {t.border_default}; border-radius: 11px; "
-                    "font-size: 11px; font-weight: 600;"
-                )
-                lbl.setStyleSheet(f"color: {t.text_muted}; font-size: 12px;")
-
-        for idx, line in enumerate(self._lines, start=1):
-            color = t.success if idx < self._active_stage else t.border_default
-            line.setStyleSheet(f"background-color: {color}; border: none;")
+    def _update_elided(self) -> None:
+        w = max(20, self.width())
+        elided = self.fontMetrics().elidedText(self._full_text, self._elide_mode, w)
+        super().setText(elided)
 
 
 class AvatarLabel(QLabel):
-    """Circular face thumbnail label with cached circular clipping."""
+    """Circular face thumbnail with flat neutral initials circle when no thumbnail exists."""
 
-    def __init__(self, size: int = 64, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, size: int = 60, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._size = size
         self._thumb_path: Optional[str] = None
+        self._display_name: str = ""
         self.setFixedSize(size, size)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        tm = get_theme_manager()
-        tm.theme_changed.connect(self._on_theme_changed)
-        self._apply_ring(tm.tokens)
-        self.set_image_path(None)
+        get_theme_manager().theme_changed.connect(self._on_theme_changed)
 
-    def _on_theme_changed(self, tokens: ThemeTokens) -> None:
-        self._apply_ring(tokens)
-        if not self._thumb_path:
-            self.set_image_path(None)
+    def _on_theme_changed(self, _tokens: ThemeTokens) -> None:
+        self.set_person(self._thumb_path, self._display_name)
 
-    def _apply_ring(self, tokens: ThemeTokens) -> None:
-        r = self._size // 2
-        self.setStyleSheet(
-            f"background-color: {tokens.bg_subtle}; "
-            f"border: 2px solid {tokens.border_default}; "
-            f"border-radius: {r}px;"
-        )
+    def set_image_path(self, thumb_path: Optional[str], display_name: str = "") -> None:
+        self.set_person(thumb_path, display_name)
 
-    def set_image_path(self, thumb_path: Optional[str]) -> None:
+    def set_person(self, thumb_path: Optional[str], display_name: str = "") -> None:
         self._thumb_path = thumb_path
+        self._display_name = display_name
         if thumb_path and Path(thumb_path).is_file():
-            cache_key = f"avatar:{self._size}:{thumb_path}"
+            cache_key = f"avatar_v2:{self._size}:{thumb_path}"
             pm = QPixmapCache.find(cache_key)
             if pm is None or pm.isNull():
                 raw = QPixmap(thumb_path)
                 if not raw.isNull():
-                    pm = self._make_circle_pixmap(raw, self._size - 4)
+                    pm = self._make_circle_pixmap(raw, self._size)
                     QPixmapCache.insert(cache_key, pm)
             if pm is not None and not pm.isNull():
                 self.setPixmap(pm)
                 return
 
-        t = get_theme_manager().tokens
-        self.setPixmap(get_icon_pixmap("person", max(20, self._size // 2), t.icon_muted))
+        self.setPixmap(self._make_initials_pixmap(self._size, display_name))
 
     @staticmethod
     def _make_circle_pixmap(src: QPixmap, diameter: int) -> QPixmap:
@@ -256,44 +136,51 @@ class AvatarLabel(QLabel):
         painter.end()
         return out
 
+    @staticmethod
+    def _make_initials_pixmap(diameter: int, display_name: str) -> QPixmap:
+        t = get_theme_manager().tokens
+        out = QPixmap(diameter, diameter)
+        out.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(t.bg_avatar_fallback))
+        painter.drawEllipse(0, 0, diameter, diameter)
 
-class EmptyStateWidget(GlassCard):
-    """Friendly empty state with icon, title, explanation, and one clear action."""
+        initials = _initials_for_name(display_name)
+        font = QFont()
+        font.setPixelSize(max(12, diameter // 3))
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(QColor(t.text_primary))
+        painter.drawText(out.rect(), Qt.AlignmentFlag.AlignCenter, initials)
+        painter.end()
+        return out
+
+
+class EmptyStateWidget(QWidget):
+    """Borderless centered empty state: single plain line + one action button."""
 
     action_triggered = Signal()
 
     def __init__(
         self,
-        icon_name: str,
-        title: str,
-        description: str,
+        message: str,
         action_text: Optional[str] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
-        super().__init__(card_role="glass", parent=parent)
-        self._icon_name = icon_name
-
+        super().__init__(parent)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(32, 36, 32, 36)
+        outer.setContentsMargins(24, 32, 24, 32)
         outer.setSpacing(12)
         outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self._icon_holder = QLabel()
-        self._icon_holder.setFixedSize(56, 56)
-        self._icon_holder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        outer.addWidget(self._icon_holder, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        self._title_lbl = QLabel(title)
-        self._title_lbl.setProperty("role", "sectionTitle")
-        self._title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        outer.addWidget(self._title_lbl)
-
-        self._desc_lbl = QLabel(description)
-        self._desc_lbl.setProperty("role", "secondary")
-        self._desc_lbl.setWordWrap(True)
-        self._desc_lbl.setMaximumWidth(420)
-        self._desc_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        outer.addWidget(self._desc_lbl)
+        self._msg_lbl = QLabel(message)
+        self._msg_lbl.setProperty("role", "secondary")
+        self._msg_lbl.setWordWrap(True)
+        self._msg_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._msg_lbl.setMaximumWidth(420)
+        outer.addWidget(self._msg_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self._action_btn = QPushButton(action_text or "")
         self._action_btn.setProperty("variant", "primary")
@@ -301,57 +188,33 @@ class EmptyStateWidget(GlassCard):
         self._action_btn.clicked.connect(self.action_triggered.emit)
         outer.addWidget(self._action_btn, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        tm = get_theme_manager()
-        tm.theme_changed.connect(self.apply_theme)
-        self.apply_theme(tm.tokens)
-
-    def set_content(
-        self,
-        title: Optional[str] = None,
-        description: Optional[str] = None,
-        action_text: Optional[str] = None,
-    ) -> None:
-        if title is not None:
-            self._title_lbl.setText(title)
-        if description is not None:
-            self._desc_lbl.setText(description)
+    def set_content(self, message: str, action_text: Optional[str] = None) -> None:
+        self._msg_lbl.setText(message)
         if action_text is not None:
             self._action_btn.setText(action_text)
             self._action_btn.setVisible(bool(action_text))
 
-    def apply_theme(self, t: ThemeTokens) -> None:
-        self._icon_holder.setStyleSheet(
-            f"background-color: {t.accent_soft}; "
-            f"border: 1px solid {t.accent_border}; "
-            "border-radius: 28px;"
-        )
-        self._icon_holder.setPixmap(get_icon_pixmap(self._icon_name, 26, t.accent))
-
 
 class ToastBanner(QFrame):
-    """Non-blocking toast notification with optional Undo button (zero idle timers)."""
+    """Quiet flat toast notification with optional Undo (zero idle timers)."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setProperty("card", "toast")
+        self.setProperty("surface", "toast")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._undo_cb: Optional[Callable[[], None]] = None
 
         row = QHBoxLayout(self)
-        row.setContentsMargins(14, 10, 12, 10)
+        row.setContentsMargins(14, 10, 10, 10)
         row.setSpacing(10)
-
-        self._dot = QLabel()
-        self._dot.setFixedSize(10, 10)
-        row.addWidget(self._dot)
 
         self._msg = QLabel("")
         self._msg.setWordWrap(True)
-        self._msg.setMaximumWidth(360)
+        self._msg.setMaximumWidth(340)
         row.addWidget(self._msg, stretch=1)
 
         self._undo_btn = QPushButton("Undo")
-        self._undo_btn.setProperty("variant", "ghost")
+        self._undo_btn.setProperty("variant", "link")
         self._undo_btn.setVisible(False)
         self._undo_btn.clicked.connect(self._on_undo)
         row.addWidget(self._undo_btn)
@@ -359,7 +222,7 @@ class ToastBanner(QFrame):
         self._close_btn = QPushButton()
         self._close_btn.setProperty("variant", "icon")
         self._close_btn.setFixedSize(24, 24)
-        self._close_btn.setToolTip("Dismiss notification")
+        self._close_btn.setToolTip("Dismiss")
         self._close_btn.clicked.connect(self.dismiss)
         row.addWidget(self._close_btn)
 
@@ -377,14 +240,7 @@ class ToastBanner(QFrame):
         undo_callback: Optional[Callable[[], None]] = None,
     ) -> None:
         t = get_theme_manager().tokens
-        color = {
-            "success": t.success,
-            "warning": t.warning,
-            "error": t.danger,
-        }.get(kind, t.accent)
-
-        self._dot.setStyleSheet(f"background-color: {color}; border-radius: 5px;")
-        self._close_btn.setIcon(get_icon_pixmap("close", 12, t.icon_muted))
+        self._close_btn.setIcon(get_icon_pixmap("close", 14, t.text_secondary))
         self._msg.setText(message)
         self._undo_cb = undo_callback
         self._undo_btn.setVisible(undo_callback is not None)
@@ -400,10 +256,10 @@ class ToastBanner(QFrame):
         if parent is None:
             return
         self.adjustSize()
-        w = max(260, min(460, self.sizeHint().width()))
+        w = max(240, min(420, self.sizeHint().width()))
         h = self.sizeHint().height()
         self.setFixedWidth(w)
-        self.move(max(16, parent.width() - w - 24), max(16, parent.height() - h - 24))
+        self.move(max(16, parent.width() - w - 20), max(16, parent.height() - h - 20))
 
     def _on_undo(self) -> None:
         cb = self._undo_cb

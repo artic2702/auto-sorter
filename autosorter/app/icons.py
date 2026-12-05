@@ -1,9 +1,8 @@
 """
-Unified SVG icon renderer & cache for Auto-Sorter.
+Monochrome outline SVG icon renderer & cache for Auto-Sorter.
 
-Renders crisp 24x24 geometric SVG icons once per (name, size, color) into an
-in-memory QPixmap/QIcon cache so there is zero repeated SVG parsing and zero
-emoji-font inconsistency across Windows builds.
+Uses a single uniform 1.6px-stroke outline icon set (16-18 px) rendered in the
+active theme's text color and cached by (name, size, color).
 """
 
 from __future__ import annotations
@@ -43,7 +42,6 @@ _SVG_PATHS: Dict[str, str] = {
     "similar": (
         '<circle cx="10.5" cy="10.5" r="6"/>'
         '<path d="M20 20l-4.5-4.5"/>'
-        '<path d="M8 10.5h5M10.5 8v5"/>'
     ),
     "favorites": (
         '<path d="M12 20.5l-7.2-6.8A4.6 4.6 0 0 1 11.4 7L12 7.7l.6-.7a4.6 4.6 0 0 1 6.6 6.7z"/>'
@@ -74,18 +72,6 @@ _SVG_PATHS: Dict[str, str] = {
     ),
     "folder": (
         '<path d="M3 6a2 2 0 0 1 2-2h4.5l2 2H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
-    ),
-    "play": (
-        '<path fill="currentColor" stroke="none" d="M7 5.5v13l11-6.5z"/>'
-    ),
-    "stop": (
-        '<rect x="6" y="6" width="12" height="12" rx="2"/>'
-    ),
-    "refresh": (
-        '<path d="M20 11a8 8 0 0 0-14.5-4.5L3 9"/>'
-        '<path d="M3 4v5h5"/>'
-        '<path d="M4 13a8 8 0 0 0 14.5 4.5L21 15"/>'
-        '<path d="M21 20v-5h-5"/>'
     ),
     "sidebar": (
         '<rect x="3" y="4" width="18" height="16" rx="2"/>'
@@ -147,31 +133,9 @@ _SVG_PATHS: Dict[str, str] = {
         '<path d="M20 12.6L12.6 20a2 2 0 0 1-2.8 0L4 14.2V4h10.2l5.8 5.8a2 2 0 0 1 0 2.8z"/>'
         '<circle cx="8.5" cy="8.5" r="1.2"/>'
     ),
-    "shield": (
-        '<path d="M12 3l7 3v5.5c0 4.7-3 8.4-7 9.5-4-1.1-7-4.8-7-9.5V6z"/>'
-        '<path d="M9 12l2 2 4-4"/>'
-    ),
-    "sparkles": (
-        '<path d="M12 3l1.8 4.2L18 9l-4.2 1.8L12 15l-1.8-4.2L6 9l4.2-1.8z"/>'
-        '<path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z"/>'
-    ),
     "doc": (
         '<path d="M6 3h8l4 4v14H6z"/>'
         '<path d="M14 3v4h4M9 12h6M9 16h4"/>'
-    ),
-    "sun": (
-        '<circle cx="12" cy="12" r="4"/>'
-        '<path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'
-    ),
-    "moon": (
-        '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/>'
-    ),
-    "monitor": (
-        '<rect x="3" y="4" width="18" height="12" rx="2"/>'
-        '<path d="M8 20h8M12 16v4"/>'
-    ),
-    "star": (
-        '<path d="M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.9L12 16.4l-5.2 2.8 1-5.9-4.3-4.1 5.9-.9z"/>'
     ),
 }
 
@@ -180,8 +144,8 @@ _PIXMAP_CACHE: Dict[Tuple[str, int, str], QPixmap] = {}
 _ICON_CACHE: Dict[Tuple[str, int, str], QIcon] = {}
 
 
-def get_icon_pixmap(name: str, size: int = 18, color: str = "#E6EBF5") -> QPixmap:
-    """Render (or return cached) an SVG icon as a QPixmap."""
+def get_icon_pixmap(name: str, size: int = 16, color: str = "#f3f3f4") -> QPixmap:
+    """Render (or return cached) an outline SVG icon as a QPixmap."""
     key = (name, size, color)
     cached = _PIXMAP_CACHE.get(key)
     if cached is not None and not cached.isNull():
@@ -190,7 +154,7 @@ def get_icon_pixmap(name: str, size: int = 18, color: str = "#E6EBF5") -> QPixma
     body = _SVG_PATHS.get(name, _SVG_PATHS["info"])
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
-        f'fill="none" stroke="{color}" stroke-width="1.85" '
+        f'fill="none" stroke="{color}" stroke-width="1.65" '
         f'stroke-linecap="round" stroke-linejoin="round" color="{color}">'
         f"{body}</svg>"
     )
@@ -207,7 +171,7 @@ def get_icon_pixmap(name: str, size: int = 18, color: str = "#E6EBF5") -> QPixma
     return pm
 
 
-def get_icon(name: str, size: int = 18, color: str = "#E6EBF5") -> QIcon:
+def get_icon(name: str, size: int = 16, color: str = "#f3f3f4") -> QIcon:
     """Return a cached QIcon for the given icon name, size, and hex color."""
     key = (name, size, color)
     cached = _ICON_CACHE.get(key)
@@ -219,6 +183,5 @@ def get_icon(name: str, size: int = 18, color: str = "#E6EBF5") -> QIcon:
 
 
 def clear_icon_cache() -> None:
-    """Clear rendered icon caches (rarely needed)."""
     _PIXMAP_CACHE.clear()
     _ICON_CACHE.clear()
