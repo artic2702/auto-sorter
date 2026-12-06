@@ -1,12 +1,12 @@
 """
 Main application window shell for Auto-Sorter.
 
-Provides:
-- Collapsible left sidebar with icon + label items and active accent pill
-- Top bar with 200 ms debounced search (people & albums), Scan button, and status pill
-- Lazy-created pages inside a QStackedWidget to keep idle RAM low
-- Persistent window geometry, sidebar state, and theme via QSettings
-- Non-blocking toast notifications and pipeline orchestration with ETA
+Calm native layout:
+- 200 px sidebar with flat shade, 36 px borderless rows, monochrome outline icons,
+  plain-text counts, ~10% accent selection + left accent bar, and auto-collapse < 900 px
+- Quiet sidebar footer showing scan progress only while scanning
+- Top bar with only a 200 ms debounced search field on the left
+- Lazy-created pages in a QStackedWidget
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from PySide6.QtCore import QByteArray, QSettings, Qt, QThread, QTimer
+from PySide6.QtCore import QByteArray, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QPixmapCache
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMenu,
+    QProgressBar,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -34,7 +35,7 @@ from PySide6.QtWidgets import (
 
 from autosorter import __version__
 from autosorter.app.collections_store import CollectionsStore
-from autosorter.app.icons import get_icon, get_icon_pixmap
+from autosorter.app.icons import get_icon
 from autosorter.app.theme import (
     ThemeTokens,
     apply_windows_backdrop,
@@ -48,7 +49,6 @@ from autosorter.logging_setup import setup_logging
 
 log = logging.getLogger(__name__)
 
-# Plain-language stage titles (no jargon like embedding/clustering)
 _STAGE_TITLES = {
     1: "Scanning photos",
     2: "Detecting faces",
@@ -56,32 +56,130 @@ _STAGE_TITLES = {
     4: "Grouping people",
 }
 
-SIDEBAR_EXPANDED_WIDTH = 212
-SIDEBAR_COLLAPSED_WIDTH = 64
+_STAGE_SHORT = {
+    1: "Scanning",
+    2: "Detecting",
+    3: "Recognizing",
+    4: "Grouping",
+}
+
+SIDEBAR_EXPANDED_WIDTH = 200
+SIDEBAR_COLLAPSED_WIDTH = 56
+AUTO_COLLAPSE_WIDTH = 900
 
 PRIMARY_NAV_ITEMS = [
-    ("home", "Home", "home"),
-    ("photos", "Photos", "photos"),
-    ("people", "People", "people"),
-    ("albums", "Albums", "albums"),
-    ("similar", "Similar", "similar"),
-    ("favorites", "Favorites", "favorites"),
+    ("home", "Home", "home", False),
+    ("photos", "Photos", "photos", True),
+    ("people", "People", "people", True),
+    ("albums", "Albums", "albums", True),
+    ("similar", "Similar", "similar", False),
+    ("favorites", "Favorites", "favorites", True),
 ]
 
 SECONDARY_NAV_ITEMS = [
-    ("export", "Export", "export"),
-    ("settings", "Settings", "settings"),
+    ("export", "Export", "export", False),
+    ("settings", "Settings", "settings", False),
 ]
 
 
-class _LazyPlaceholderPage(QWidget):
-    """Lightweight placeholder for pages implemented in later steps."""
+class _NavRow(QFrame):
+    """36 px sidebar navigation row with left accent bar, icon, label, and optional count."""
+
+    clicked = Signal()
 
     def __init__(
         self,
+        key: str,
+        label: str,
         icon_name: str,
-        title: str,
-        description: str,
+        show_count: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.key = key
+        self.label_text = label
+        self.icon_name = icon_name
+        self._active = False
+        self._collapsed = False
+
+        self.setProperty("navRow", True)
+        self.setProperty("active", False)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMinimumHeight(36)
+        self.setToolTip(label)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 2, 10, 2)
+        row.setSpacing(6)
+
+        self._accent_bar = QFrame()
+        self._accent_bar.setFixedSize(3, 18)
+        row.addWidget(self._accent_bar)
+
+        self._btn = QPushButton(label)
+        self._btn.setProperty("role", "navBtn")
+        self._btn.setProperty("active", False)
+        self._btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn.clicked.connect(self.clicked.emit)
+        row.addWidget(self._btn, stretch=1)
+
+        self._count_lbl: Optional[QLabel] = None
+        if show_count:
+            self._count_lbl = QLabel("")
+            self._count_lbl.setProperty("role", "caption")
+            self._count_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self._count_lbl.setVisible(False)
+            row.addWidget(self._count_lbl)
+
+    def set_active(self, active: bool, tokens: ThemeTokens) -> None:
+        self._active = active
+        self.setProperty("active", active)
+        self._btn.setProperty("active", active)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self._btn.style().unpolish(self._btn)
+        self._btn.style().polish(self._btn)
+        self.apply_theme(tokens)
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = collapsed
+        self._btn.setText("" if collapsed else self.label_text)
+        if self._count_lbl is not None:
+            has_val = bool(self._count_lbl.text())
+            self._count_lbl.setVisible((not collapsed) and has_val)
+
+    def set_count(self, count: Optional[int]) -> None:
+        if self._count_lbl is None:
+            return
+        if count is None or count <= 0:
+            self._count_lbl.setText("")
+            self._count_lbl.setVisible(False)
+        else:
+            self._count_lbl.setText(f"{count:,}")
+            self._count_lbl.setVisible(not self._collapsed)
+
+    def apply_theme(self, tokens: ThemeTokens) -> None:
+        bar_color = tokens.accent if self._active else "transparent"
+        self._accent_bar.setStyleSheet(
+            f"background-color: {bar_color}; border-radius: 1px; border: none;"
+        )
+        icon_color = tokens.text_primary if self._active else tokens.text_secondary
+        self._btn.setIcon(get_icon(self.icon_name, 16, icon_color))
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
+class _LazyPlaceholderPage(QWidget):
+    """Quiet placeholder for pages not yet migrated in the current step."""
+
+    def __init__(
+        self,
+        message: str,
         action_text: Optional[str] = None,
         on_action: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
@@ -89,25 +187,19 @@ class _LazyPlaceholderPage(QWidget):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(16)
-
-        hdr = QLabel(title)
-        hdr.setProperty("role", "pageTitle")
-        layout.addWidget(hdr)
-
-        empty = EmptyStateWidget(icon_name, title, description, action_text)
+        empty = EmptyStateWidget(message, action_text)
         if on_action is not None:
             empty.action_triggered.connect(on_action)
         layout.addWidget(empty, stretch=1)
 
 
 class MainWindow(QMainWindow):
-    """Main Auto-Sorter shell with collapsible sidebar, top bar, and lazy pages."""
+    """Main Auto-Sorter shell: 200 px sidebar, search-only top bar, lazy pages."""
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"Auto-Sorter {__version__}")
-        self.setMinimumSize(900, 600)
+        self.setMinimumSize(820, 560)
         self.resize(1120, 740)
 
         self._theme_manager = get_theme_manager()
@@ -127,17 +219,16 @@ class MainWindow(QMainWindow):
 
         self._collections = CollectionsStore(None)
 
-        # --- Shell UI state ---
+        # --- Shell state ---
         self._settings = QSettings("AutoSorter", "Auto-Sorter")
-        self._sidebar_collapsed: bool = bool(
-            self._settings.value("ui/sidebar_collapsed", False, type=bool)
-        )
+        self._manual_expand_narrow: bool = False
+        self._sidebar_collapsed: bool = False
         self._current_page_key: str = "home"
-        self._nav_buttons: Dict[str, QPushButton] = {}
+        self._nav_rows: Dict[str, _NavRow] = {}
         self._pages: Dict[str, QWidget] = {}
         self._page_builders: Dict[str, Callable[[], QWidget]] = {}
 
-        # Debounce timer for search box (~200 ms, single-shot so zero idle CPU)
+        # Debounced search (~200 ms single-shot)
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(200)
@@ -146,7 +237,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._register_page_builders()
         self._restore_geometry()
-        self._apply_sidebar_state()
+        self._update_responsive_sidebar()
         self._theme_manager.theme_changed.connect(self._on_theme_changed)
         self._on_theme_changed(self._theme_manager.tokens)
 
@@ -164,23 +255,20 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # --- Left Collapsible Sidebar ---
+        # --- Left Sidebar (200 px) ---
         self._sidebar = QFrame()
         self._sidebar.setObjectName("Sidebar")
         self._sidebar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._sidebar.setFixedWidth(SIDEBAR_EXPANDED_WIDTH)
+
         sb_layout = QVBoxLayout(self._sidebar)
-        sb_layout.setContentsMargins(10, 14, 10, 14)
-        sb_layout.setSpacing(6)
+        sb_layout.setContentsMargins(8, 14, 8, 12)
+        sb_layout.setSpacing(2)
 
-        # Brand + Collapse button row
+        # Header: small semibold app name (collapse button shown only when < 900 px)
         brand_row = QHBoxLayout()
-        brand_row.setContentsMargins(4, 0, 4, 8)
-        brand_row.setSpacing(8)
-
-        self._brand_icon = QLabel()
-        self._brand_icon.setFixedSize(26, 26)
-        self._brand_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        brand_row.addWidget(self._brand_icon)
+        brand_row.setContentsMargins(10, 2, 6, 10)
+        brand_row.setSpacing(6)
 
         self._brand_label = QLabel("Auto-Sorter")
         self._brand_label.setProperty("role", "sectionTitle")
@@ -188,98 +276,88 @@ class MainWindow(QMainWindow):
 
         self._collapse_btn = QPushButton()
         self._collapse_btn.setProperty("variant", "icon")
-        self._collapse_btn.setFixedSize(30, 30)
-        self._collapse_btn.setToolTip("Collapse sidebar")
-        self._collapse_btn.clicked.connect(self._toggle_sidebar)
+        self._collapse_btn.setFixedSize(28, 28)
+        self._collapse_btn.setToolTip("Toggle sidebar")
+        self._collapse_btn.clicked.connect(self._toggle_narrow_sidebar)
+        self._collapse_btn.setVisible(False)
         brand_row.addWidget(self._collapse_btn)
 
         sb_layout.addLayout(brand_row)
 
-        for key, label, icon_name in PRIMARY_NAV_ITEMS:
-            btn = self._make_nav_button(key, label, icon_name)
-            sb_layout.addWidget(btn)
+        for key, label, icon_name, show_count in PRIMARY_NAV_ITEMS:
+            row = _NavRow(key, label, icon_name, show_count=show_count)
+            row.clicked.connect(lambda k=key: self.navigate_to(k))
+            self._nav_rows[key] = row
+            sb_layout.addWidget(row)
 
         sb_layout.addStretch(1)
 
+        # Quiet scan indicator in sidebar footer (visible only while scanning)
+        self._sidebar_scan_box = QWidget()
+        scan_box_layout = QVBoxLayout(self._sidebar_scan_box)
+        scan_box_layout.setContentsMargins(10, 6, 10, 8)
+        scan_box_layout.setSpacing(6)
+
+        self._sidebar_scan_label = QLabel("Scanning...")
+        self._sidebar_scan_label.setProperty("role", "caption")
+        scan_box_layout.addWidget(self._sidebar_scan_label)
+
+        self._sidebar_scan_bar = QProgressBar()
+        self._sidebar_scan_bar.setRange(0, 0)
+        scan_box_layout.addWidget(self._sidebar_scan_bar)
+
+        self._sidebar_scan_box.setVisible(False)
+        sb_layout.addWidget(self._sidebar_scan_box)
+
         divider = QFrame()
         divider.setObjectName("SidebarDivider")
-        divider.setFrameShape(QFrame.Shape.HLine)
+        divider.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        divider.setFrameShape(QFrame.Shape.NoFrame)
+        divider.setFixedHeight(1)
         sb_layout.addWidget(divider)
         sb_layout.addSpacing(4)
 
-        for key, label, icon_name in SECONDARY_NAV_ITEMS:
-            btn = self._make_nav_button(key, label, icon_name)
-            sb_layout.addWidget(btn)
+        for key, label, icon_name, show_count in SECONDARY_NAV_ITEMS:
+            row = _NavRow(key, label, icon_name, show_count=show_count)
+            row.clicked.connect(lambda k=key: self.navigate_to(k))
+            self._nav_rows[key] = row
+            sb_layout.addWidget(row)
 
         root_layout.addWidget(self._sidebar)
 
-        # --- Right Area (Top Bar + Content Stack) ---
+        # --- Right Area (Search-only Top Bar + Stacked Content) ---
         right_col = QWidget()
         right_col.setObjectName("AppContentArea")
         right_layout = QVBoxLayout(right_col)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(0)
 
-        # Top Bar
         self._topbar = QFrame()
         self._topbar.setObjectName("TopBar")
         self._topbar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._topbar.setFixedHeight(60)
         tb_layout = QHBoxLayout(self._topbar)
-        tb_layout.setContentsMargins(20, 10, 20, 10)
+        tb_layout.setContentsMargins(24, 10, 24, 10)
         tb_layout.setSpacing(12)
 
-        # Search container
         self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("Search people or albums...")
+        self._search_edit.setPlaceholderText("Search people or albums")
         self._search_edit.setClearButtonEnabled(True)
-        self._search_edit.setMaximumWidth(360)
-        self._search_edit.setMinimumWidth(200)
+        self._search_edit.setMaximumWidth(340)
+        self._search_edit.setMinimumWidth(180)
         self._search_edit.setToolTip("Search discovered people and albums")
         self._search_edit.textChanged.connect(self._on_search_text_changed)
         self._search_edit.returnPressed.connect(self._execute_search)
         tb_layout.addWidget(self._search_edit, stretch=1)
-
-        tb_layout.addStretch(1)
-
-        # Status indicator pill
-        self._status_pill = QLabel("No folder selected")
-        self._status_pill.setProperty("pill", "neutral")
-        self._status_pill.setToolTip("Current library and scan status")
-        tb_layout.addWidget(self._status_pill)
-
-        # Primary Scan / Select Folder button in top bar
-        self._topbar_scan_btn = QPushButton("Select Folder")
-        self._topbar_scan_btn.setProperty("variant", "primary")
-        self._topbar_scan_btn.setToolTip("Choose a photo folder or start scanning")
-        self._topbar_scan_btn.clicked.connect(self._on_primary_scan_action)
-        tb_layout.addWidget(self._topbar_scan_btn)
+        tb_layout.addStretch(2)
 
         right_layout.addWidget(self._topbar)
 
-        # Stacked content pages (created lazily)
         self._stack = QStackedWidget()
         right_layout.addWidget(self._stack, stretch=1)
 
         root_layout.addWidget(right_col, stretch=1)
 
-        # Toast banner (anchored over main window)
         self._toast = ToastBanner(self)
-
-    def _make_nav_button(self, key: str, label: str, icon_name: str) -> QPushButton:
-        btn = QPushButton(label)
-        btn.setProperty("role", "nav")
-        btn.setProperty("navKey", key)
-        btn.setProperty("navLabel", label)
-        btn.setProperty("iconName", icon_name)
-        btn.setProperty("active", False)
-        btn.setCheckable(False)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setMinimumHeight(38)
-        btn.setToolTip(label)
-        btn.clicked.connect(lambda _checked=False, k=key: self.navigate_to(k))
-        self._nav_buttons[key] = btn
-        return btn
 
     # ==================================================================
     # Lazy Page Registration & Navigation
@@ -298,97 +376,74 @@ class MainWindow(QMainWindow):
         }
 
     def _build_home_page(self) -> QWidget:
-        try:
-            from autosorter.app.dashboard_page import DashboardPage
+        from autosorter.app.dashboard_page import DashboardPage
 
-            page = DashboardPage(self)
-            page.select_folder_requested.connect(self._pick_photo_folder)
-            page.scan_requested.connect(self._on_primary_scan_action)
-            page.cancel_requested.connect(self._cancel_pipeline)
-            page.navigate_requested.connect(self.navigate_to)
-            page.photo_activated.connect(self._open_photo_viewer)
-            return page
-        except ImportError:
-            return _LazyPlaceholderPage(
-                "home",
-                "Dashboard",
-                "Choose a photo folder to organize your library offline.",
-                "Select Folder",
-                self._pick_photo_folder,
-            )
+        page = DashboardPage(self)
+        page.select_folder_requested.connect(self._pick_photo_folder)
+        page.scan_requested.connect(self._on_primary_scan_action)
+        page.cancel_requested.connect(self._cancel_pipeline)
+        page.navigate_requested.connect(self.navigate_to)
+        page.photo_activated.connect(self._open_photo_viewer)
+        return page
 
     def _build_photos_page(self) -> QWidget:
         return _LazyPlaceholderPage(
-            "photos",
-            "Photos",
-            "Select and scan a photo folder to browse your library here.",
+            "All scanned photos will appear here.",
             "Go to Home",
             lambda: self.navigate_to("home"),
         )
 
     def _build_people_page(self) -> QWidget:
         return _LazyPlaceholderPage(
-            "people",
-            "People",
-            "People discovered in your photos will appear here for naming and grouping.",
+            "People discovered in your photos will appear here.",
             "Go to Home",
             lambda: self.navigate_to("home"),
         )
 
     def _build_albums_page(self) -> QWidget:
         return _LazyPlaceholderPage(
-            "albums",
-            "Albums",
-            "Smart albums and your custom photo collections appear here.",
+            "Smart albums and custom albums will appear here.",
             "Go to Home",
             lambda: self.navigate_to("home"),
         )
 
     def _build_similar_page(self) -> QWidget:
         return _LazyPlaceholderPage(
-            "similar",
-            "Similar Faces",
-            "Find matching faces across your entire library once photos are scanned.",
+            "Find matching faces across your library.",
             "Go to Home",
             lambda: self.navigate_to("home"),
         )
 
     def _build_favorites_page(self) -> QWidget:
         return _LazyPlaceholderPage(
-            "favorites",
-            "Favorites",
-            "Heart any photo in your library to collect your favorites here.",
-            "Browse Photos",
-            lambda: self.navigate_to("photos"),
+            "Photos you mark as favorites will appear here.",
+            "Go to Home",
+            lambda: self.navigate_to("home"),
         )
 
     def _build_export_page(self) -> QWidget:
         return _LazyPlaceholderPage(
-            "export",
-            "Export",
-            "Copy organized person folders and albums safely to any destination.",
+            "Export organized person folders to any destination.",
             "Go to Home",
             lambda: self.navigate_to("home"),
         )
 
     def _build_settings_page(self) -> QWidget:
         return _LazyPlaceholderPage(
-            "settings",
-            "Settings",
-            "Configure appearance, scan speed, and folder locations.",
+            "Appearance, scan speed, and folder settings.",
+            "Go to Home",
+            lambda: self.navigate_to("home"),
         )
 
     def _get_or_create_page(self, key: str) -> QWidget:
         if key in self._pages:
             return self._pages[key]
-        builder = self._page_builders[key]
-        page = builder()
+        page = self._page_builders[key]()
         self._pages[key] = page
         self._stack.addWidget(page)
         return page
 
     def navigate_to(self, key: str) -> None:
-        """Switch to a sidebar page, lazily creating it if needed."""
         if key not in self._page_builders:
             return
 
@@ -405,12 +460,9 @@ class MainWindow(QMainWindow):
         self._stack.setCurrentWidget(page)
         self._current_page_key = key
 
-        for btn_key, btn in self._nav_buttons.items():
-            is_active = btn_key == key
-            btn.setProperty("active", is_active)
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
-        self._refresh_nav_icons(self._theme_manager.tokens)
+        tokens = self._theme_manager.tokens
+        for row_key, row in self._nav_rows.items():
+            row.set_active(row_key == key, tokens)
 
         if hasattr(page, "refresh"):
             try:
@@ -419,48 +471,36 @@ class MainWindow(QMainWindow):
                 log.exception("Failed to refresh page '%s'", key)
 
     # ==================================================================
-    # Sidebar Collapse & Theming
+    # Responsive Sidebar & Theming
     # ==================================================================
 
-    def _toggle_sidebar(self) -> None:
-        self._sidebar_collapsed = not self._sidebar_collapsed
-        self._settings.setValue("ui/sidebar_collapsed", self._sidebar_collapsed)
-        self._apply_sidebar_state()
+    def _toggle_narrow_sidebar(self) -> None:
+        self._manual_expand_narrow = not self._manual_expand_narrow
+        self._update_responsive_sidebar()
 
-    def _apply_sidebar_state(self) -> None:
-        collapsed = self._sidebar_collapsed
+    def _update_responsive_sidebar(self) -> None:
+        is_narrow = self.width() < AUTO_COLLAPSE_WIDTH
+        self._collapse_btn.setVisible(is_narrow)
+        if not is_narrow:
+            self._manual_expand_narrow = False
+            collapsed = False
+        else:
+            collapsed = not self._manual_expand_narrow
+
+        self._sidebar_collapsed = collapsed
         self._sidebar.setFixedWidth(
             SIDEBAR_COLLAPSED_WIDTH if collapsed else SIDEBAR_EXPANDED_WIDTH
         )
         self._brand_label.setVisible(not collapsed)
-        self._collapse_btn.setToolTip(
-            "Expand sidebar" if collapsed else "Collapse sidebar"
-        )
-        for btn in self._nav_buttons.values():
-            label = btn.property("navLabel") or ""
-            btn.setText("" if collapsed else label)
+        self._sidebar_scan_box.setVisible(self._pipeline_running and not collapsed)
+        for row in self._nav_rows.values():
+            row.set_collapsed(collapsed)
 
     def _on_theme_changed(self, tokens: ThemeTokens) -> None:
         apply_windows_backdrop(self, tokens.is_dark)
-        self._brand_icon.setPixmap(get_icon_pixmap("sparkles", 20, tokens.accent))
-        self._collapse_btn.setIcon(get_icon("sidebar", 16, tokens.icon_muted))
-        self._refresh_nav_icons(tokens)
-        self._refresh_scan_button_icon(tokens)
-
-    def _refresh_nav_icons(self, tokens: ThemeTokens) -> None:
-        for key, btn in self._nav_buttons.items():
-            icon_name = btn.property("iconName") or key
-            is_active = bool(btn.property("active"))
-            color = tokens.accent if is_active else tokens.icon_muted
-            btn.setIcon(get_icon(icon_name, 18, color))
-
-    def _refresh_scan_button_icon(self, tokens: ThemeTokens) -> None:
-        if self._pipeline_running:
-            self._topbar_scan_btn.setIcon(get_icon("stop", 15, tokens.text_on_accent))
-        elif self._photo_folder is None:
-            self._topbar_scan_btn.setIcon(get_icon("folder", 15, tokens.text_on_accent))
-        else:
-            self._topbar_scan_btn.setIcon(get_icon("play", 15, tokens.text_on_accent))
+        self._collapse_btn.setIcon(get_icon("sidebar", 16, tokens.text_secondary))
+        for row in self._nav_rows.values():
+            row.apply_theme(tokens)
 
     # ==================================================================
     # Search (200 ms Debounced)
@@ -477,7 +517,7 @@ class MainWindow(QMainWindow):
         if not query:
             return
         if self._data_folder is None:
-            self.show_toast("Select a photo folder first to search.", kind="info")
+            self.show_toast("Choose a photo folder first to search.")
             return
 
         db_path = self._data_folder / "library.db"
@@ -507,7 +547,7 @@ class MainWindow(QMainWindow):
 
         menu = QMenu(self)
         if not matches_people and not matches_albums:
-            empty_act = menu.addAction(f"No people or albums matching \"{query}\"")
+            empty_act = menu.addAction(f'No matches for "{query}"')
             empty_act.setEnabled(False)
         else:
             if matches_people:
@@ -515,7 +555,7 @@ class MainWindow(QMainWindow):
                 hdr.setEnabled(False)
                 for p in matches_people[:8]:
                     act = QAction(
-                        f"{p['display_name']} ({p['face_count']} photos)", menu
+                        f"{p['display_name']} ({p['face_count']})", menu
                     )
                     act.triggered.connect(
                         lambda _c=False, pid=p["id"]: self._jump_to_person(pid)
@@ -575,13 +615,12 @@ class MainWindow(QMainWindow):
         return SpeedMode.NORMAL
 
     def _pick_photo_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select your photo folder")
+        folder = QFileDialog.getExistingDirectory(self, "Choose photo folder")
         if not folder:
             return
         self.set_photo_folder(Path(folder))
 
     def set_photo_folder(self, folder: Path) -> None:
-        """Set active photo folder, update auto data folder, and reload library state."""
         self._photo_folder = folder
         if not self._custom_data_folder:
             self._data_folder = self._photo_folder / ".autosorter"
@@ -605,7 +644,6 @@ class MainWindow(QMainWindow):
         self._update_library_summary()
 
     def _reset_views(self) -> None:
-        """Clear cached viewers and notify instantiated pages of folder switch."""
         for viewer in list(self._viewers):
             try:
                 viewer.close()
@@ -622,50 +660,57 @@ class MainWindow(QMainWindow):
                     pass
 
     def _update_library_summary(self) -> None:
-        """Inspect library.db and update status pill, scan button, and active pages."""
         if self._data_folder is None:
             self._library_state = {}
-            self._set_status_pill("No folder selected", "neutral")
-            self._set_scan_button_text("Select Folder")
+            self._update_sidebar_counts(None)
             self._refresh_current_page()
             return
 
         db_path = self._data_folder / "library.db"
         if not db_path.is_file():
             self._library_state = {}
-            self._set_status_pill("Ready to scan", "neutral")
-            self._set_scan_button_text("Start scan")
+            self._update_sidebar_counts(None)
             self._refresh_current_page()
             return
 
         try:
             with Database(db_path) as db:
                 state = db.get_pipeline_state()
+                all_images = db.get_all_images_with_thumbs()
+                all_persons = db.get_all_persons()
+                visible_persons, _hidden = self._collections.filter_visible_persons(all_persons)
+
+                smart_count = 0
+                if db.get_group_photos():
+                    smart_count += 1
+                if db.get_unknown_faces():
+                    smart_count += 1
+                if db.get_text_and_docs():
+                    smart_count += 1
+                album_count = smart_count + len(self._collections.list_albums())
+                fav_count = self._collections.favorite_count(all_images)
+
             self._library_state = state
+            self._update_sidebar_counts(
+                {
+                    "photos": state.get("total", len(all_images)),
+                    "people": len(visible_persons),
+                    "albums": album_count,
+                    "favorites": fav_count,
+                }
+            )
         except Exception:
             log.exception("Failed to read library state")
             self._library_state = {}
-            self._set_status_pill("Ready to scan", "neutral")
-            self._set_scan_button_text("Start scan")
-            self._refresh_current_page()
-            return
-
-        has_work = (
-            state.get("pending", 0) > 0
-            or state.get("needs_detection", 0) > 0
-            or state.get("unassigned", 0) > 0
-        )
-        if state.get("total", 0) == 0:
-            self._set_scan_button_text("Start scan")
-            self._set_status_pill("Ready to scan", "neutral")
-        elif has_work:
-            self._set_scan_button_text("Resume")
-            self._set_status_pill("Paused · Resume ready", "warning")
-        else:
-            self._set_scan_button_text("Re-scan")
-            self._set_status_pill(f"{state['total']} photos", "success")
+            self._update_sidebar_counts(None)
 
         self._refresh_current_page()
+
+    def _update_sidebar_counts(self, counts: Optional[Dict[str, int]]) -> None:
+        for key in ("photos", "people", "albums", "favorites"):
+            row = self._nav_rows.get(key)
+            if row is not None:
+                row.set_count(counts.get(key) if counts else None)
 
     def _refresh_current_page(self) -> None:
         page = self._pages.get(self._current_page_key)
@@ -674,16 +719,6 @@ class MainWindow(QMainWindow):
                 page.refresh()
             except Exception:
                 log.exception("Failed refreshing current page")
-
-    def _set_status_pill(self, text: str, variant: str = "neutral") -> None:
-        self._status_pill.setText(text)
-        self._status_pill.setProperty("pill", variant)
-        self._status_pill.style().unpolish(self._status_pill)
-        self._status_pill.style().polish(self._status_pill)
-
-    def _set_scan_button_text(self, text: str) -> None:
-        self._topbar_scan_btn.setText(text)
-        self._refresh_scan_button_icon(self._theme_manager.tokens)
 
     # ==================================================================
     # Pipeline Control & Progress (with ETA)
@@ -716,63 +751,74 @@ class MainWindow(QMainWindow):
         self._current_stage_num = 1
         self._stage_start_time = time.monotonic()
 
-        self._set_scan_button_text("Cancel")
-        self._set_status_pill("Scanning...", "accent")
+        self._sidebar_scan_box.setVisible(not self._sidebar_collapsed)
+        self._sidebar_scan_bar.setRange(0, 0)
+        self._sidebar_scan_label.setText("Scanning...")
 
         home = self._pages.get("home")
         if home is not None and hasattr(home, "set_scanning_state"):
             home.set_scanning_state(True)
-            home.update_scan_progress(1, _STAGE_TITLES[1], 0, 0, "Preparing...")
+            home.update_scan_progress(1, _STAGE_TITLES[1], 0, 0, "")
 
         self._pipeline_worker.start(QThread.Priority.LowPriority)
 
     def _cancel_pipeline(self) -> None:
         if self._pipeline_worker is not None:
             self._pipeline_worker.cancel()
-        self._topbar_scan_btn.setEnabled(False)
-        self._topbar_scan_btn.setText("Cancelling...")
-        self._set_status_pill("Stopping...", "warning")
+        self._sidebar_scan_label.setText("Stopping...")
 
     def _on_stage_changed(
         self, _stage_name: str, stage_num: int, _total_stages: int
     ) -> None:
         self._current_stage_num = stage_num
         self._stage_start_time = time.monotonic()
+        short = _STAGE_SHORT.get(stage_num, "Processing")
         title = _STAGE_TITLES.get(stage_num, "Processing")
-        self._set_status_pill(f"Stage {stage_num}/4: {title}", "accent")
+
+        self._sidebar_scan_bar.setRange(0, 0)
+        self._sidebar_scan_label.setText(f"{short}...")
 
         home = self._pages.get("home")
         if home is not None and hasattr(home, "update_scan_progress"):
-            home.update_scan_progress(stage_num, title, 0, 0, "Starting stage...")
+            home.update_scan_progress(stage_num, title, 0, 0, "")
 
-    def _on_pipeline_progress(self, done: int, total: int, detail: str) -> None:
+    def _on_pipeline_progress(self, done: int, total: int, _detail: str) -> None:
+        short = _STAGE_SHORT.get(self._current_stage_num, "Processing")
         title = _STAGE_TITLES.get(self._current_stage_num, "Processing")
         eta_text = self._format_eta(done, total)
-        info_text = f"{detail} · {eta_text}" if eta_text else detail
+
+        if total > 0:
+            pct = int(round((done / total) * 100))
+            self._sidebar_scan_bar.setRange(0, total)
+            self._sidebar_scan_bar.setValue(done)
+            self._sidebar_scan_label.setText(f"{short} · {pct}%")
+        else:
+            self._sidebar_scan_bar.setRange(0, 0)
+            self._sidebar_scan_label.setText(f"{short}...")
 
         home = self._pages.get("home")
         if home is not None and hasattr(home, "update_scan_progress"):
             home.update_scan_progress(
-                self._current_stage_num, title, done, total, info_text
+                self._current_stage_num, title, done, total, eta_text
             )
 
     def _format_eta(self, done: int, total: int) -> str:
         if total <= 0 or done < 3:
-            return "Estimating time..."
+            return ""
         elapsed = time.monotonic() - self._stage_start_time
         if elapsed < 0.8:
-            return "Estimating time..."
+            return ""
         remaining = max(0.0, (elapsed / done) * (total - done))
         secs = int(round(remaining))
         if secs < 60:
-            return f"~{secs}s left"
+            return f"about {secs} s left"
         mins, rem = divmod(secs, 60)
-        return f"~{mins}m {rem}s left"
+        return f"about {mins} m {rem} s left"
 
     def _on_pipeline_finished(self, summary: dict) -> None:
         self._pipeline_running = False
         self._pipeline_worker = None
-        self._topbar_scan_btn.setEnabled(True)
+        self._sidebar_scan_box.setVisible(False)
 
         home = self._pages.get("home")
         if home is not None and hasattr(home, "set_scanning_state"):
@@ -781,33 +827,27 @@ class MainWindow(QMainWindow):
         self._update_library_summary()
 
         if summary.get("cancelled"):
-            self.show_toast(
-                "Scan paused. You can resume anytime right where you left off.",
-                kind="warning",
-            )
+            self.show_toast("Scan paused.")
         else:
             new_cnt = summary.get("files_new", 0)
             people_cnt = summary.get("persons_found", 0)
             if new_cnt or people_cnt:
                 self.show_toast(
-                    f"Scan complete: {new_cnt} new photos, {people_cnt} people grouped.",
-                    kind="success",
+                    f"Scan finished: {new_cnt} new photos, {people_cnt} people."
                 )
             else:
-                self.show_toast("Library is up to date.", kind="success")
+                self.show_toast("Library is up to date.")
 
     def _on_pipeline_error(self, message: str) -> None:
         self._pipeline_running = False
         self._pipeline_worker = None
-        self._topbar_scan_btn.setEnabled(True)
-        self._set_scan_button_text("Resume")
-        self._set_status_pill("Error", "warning")
+        self._sidebar_scan_box.setVisible(False)
 
         home = self._pages.get("home")
         if home is not None and hasattr(home, "set_scanning_state"):
             home.set_scanning_state(False)
 
-        self.show_toast(f"Scan paused due to an error: {message}", kind="error")
+        self.show_toast(f"Scan paused: {message}", kind="error")
 
     # ==================================================================
     # Photo Viewer & Toasts
@@ -853,6 +893,7 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self._update_responsive_sidebar()
         if hasattr(self, "_toast") and self._toast.isVisible():
             self._toast.reposition()
 
