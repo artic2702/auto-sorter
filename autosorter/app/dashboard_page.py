@@ -1,45 +1,45 @@
 """
 Home Dashboard page for Auto-Sorter.
 
-Includes:
-1. Hero card (first-run privacy onboarding vs post-setup folder & Scan/Resume/Cancel)
-2. Scan progress card (visible only while scanning: 4-stage stepper, progress bar, count+%, ETA, Cancel)
-3. Compact clickable Stat cards (Photos, People, Albums, Favorites)
-4. Quick actions row (Review new people, Find similar photos, Create album, Export)
-5. Horizontally scrolling People strip (top ~10 circular avatars + View all)
-6. Recently added thumbnail strip (max ~12 cached thumbnails + View all)
-7. Friendly empty states when sections have no data yet
+Calm, content-first layout inside a single scroll area (zero nested scrollbars):
+1. First run (no folder): single centered empty state with "Choose photo folder".
+2. Slim status row (no card boxes): elided path + Change link + primary Scan/Resume/Re-scan
+   button, and one muted summary line ("24 photos · 21 faces · 8 people").
+   While scanning, expands inline into plain stage text, thin progress bar, count + ETA,
+   and a text-style Cancel button.
+3. People section: title + "View all" link + borderless horizontal row of circular avatars.
+4. Recently added: title + "View all" link + virtualized photo grid (4 px gaps, 8 px radius)
+   filling the rest of the page and scrolling together with the sections above.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPainter, QPainterPath, QPixmap, QPixmapCache
+from PySide6.QtCore import QModelIndex, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListView,
     QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 
-from autosorter.app.icons import get_icon, get_icon_pixmap
+from autosorter.app.photo_grid import PhotoGridModel, PhotoGridView
 from autosorter.app.theme import ThemeTokens, get_theme_manager
-from autosorter.app.widgets import (
-    AvatarLabel,
-    EmptyStateWidget,
-    GlassCard,
-    StageStepper,
-    StatCard,
-)
+from autosorter.app.widgets import AvatarLabel, ElidedLabel, EmptyStateWidget
 from autosorter.core.db import Database
 
 if TYPE_CHECKING:
@@ -47,13 +47,124 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_PEOPLE_STRIP_LIMIT = 10
-_RECENT_STRIP_LIMIT = 12
-_RECENT_THUMB_SIZE = 92
+_HOME_GRID_THUMB = 156
+_HOME_GRID_GAP = 4
+_HOME_GRID_RADIUS = 8
+_STAGE_NAMES = ("Scanning", "Detecting", "Recognizing", "Grouping")
 
 
-class _PersonStripChip(QFrame):
-    """Compact clickable circular-avatar person chip for the Dashboard strip."""
+class _RoundedThumbDelegate(QStyledItemDelegate):
+    """Paints edge-to-edge 8 px rounded thumbnails with 4 px gaps (zero child widgets)."""
+
+    def __init__(self, thumb_size: int = _HOME_GRID_THUMB, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._ts = thumb_size
+        self._gap = _HOME_GRID_GAP
+        self._radius = _HOME_GRID_RADIUS
+
+    def set_thumb_size(self, thumb_size: int) -> None:
+        self._ts = thumb_size
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        return QSize(self._ts + self._gap, self._ts + self._gap)
+
+    def paint(
+        self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex
+    ) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        half = self._gap // 2
+        rect = option.rect.adjusted(half, half, -half, -half)
+
+        row = index.data(Qt.ItemDataRole.UserRole)
+        thumb_path = row["thumb_path"] if row is not None else None
+        pm = self._get_cover_pixmap(thumb_path, rect.size())
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, self._radius, self._radius)
+        painter.setClipPath(path)
+
+        t = get_theme_manager().tokens
+        if pm is not None and not pm.isNull():
+            painter.drawPixmap(rect, pm)
+        else:
+            painter.fillRect(rect, QColor(t.bg_hover))
+
+        # Subtle hover or focus ring without heavy boxes
+        if option.state & QStyle.StateFlag.State_MouseOver:
+            painter.fillRect(rect, QColor(255, 255, 255, 22 if t.is_dark else 30))
+
+        painter.setClipping(False)
+        if option.state & QStyle.StateFlag.State_HasFocus:
+            painter.setPen(QColor(t.accent))
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), self._radius, self._radius)
+
+        painter.restore()
+
+    def _get_cover_pixmap(self, thumb_path: Optional[str], target: QSize) -> Optional[QPixmap]:
+        if not thumb_path:
+            return None
+        key = f"grid_cover:{target.width()}x{target.height()}:{thumb_path}"
+        pm = QPixmapCache.find(key)
+        if pm is not None and not pm.isNull():
+            return pm
+
+        raw = QPixmap(str(thumb_path))
+        if raw.isNull():
+            return None
+        scaled = raw.scaled(
+            target,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        cx = max(0, (scaled.width() - target.width()) // 2)
+        cy = max(0, (scaled.height() - target.height()) // 2)
+        cropped = scaled.copy(QRect(cx, cy, target.width(), target.height()))
+        QPixmapCache.insert(key, cropped)
+        return cropped
+
+
+class _EmbeddedPhotoGrid(PhotoGridView):
+    """Virtualized PhotoGridView embedded in Home's single scroll area (no nested scrollbars)."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent, thumb_size=_HOME_GRID_THUMB)
+        self.setStyleSheet("QListView { background: transparent; border: none; outline: none; }")
+        self.setSpacing(0)
+        self.setGridSize(QSize(_HOME_GRID_THUMB + _HOME_GRID_GAP, _HOME_GRID_THUMB + _HOME_GRID_GAP))
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._delegate = _RoundedThumbDelegate(_HOME_GRID_THUMB, self)
+        self.setItemDelegate(self._delegate)
+        self.setMouseTracking(True)
+        self.setFixedHeight(0)
+
+    def wheelEvent(self, event) -> None:
+        # Let the outer Home QScrollArea handle all wheel scrolling
+        event.ignore()
+
+    def sync_height(self, available_width: int) -> None:
+        model = self.model()
+        count = model.rowCount() if model is not None else 0
+        if count <= 0 or available_width <= 0:
+            self.setFixedHeight(0)
+            return
+        usable_w = max(160, available_width - 8)
+        cols = max(2, usable_w // (_HOME_GRID_THUMB + _HOME_GRID_GAP))
+        cell_size = max(110, usable_w // cols)
+        thumb_size = cell_size - _HOME_GRID_GAP
+        self._delegate.set_thumb_size(thumb_size)
+        self.setIconSize(QSize(thumb_size, thumb_size))
+        self.setGridSize(QSize(cell_size, cell_size))
+        rows = math.ceil(count / cols)
+        self.setFixedHeight(rows * cell_size + 4)
+
+
+class _PersonItem(QFrame):
+    """Borderless circular avatar + name + count; subtle background on hover only."""
 
     clicked = Signal(int)
 
@@ -67,33 +178,34 @@ class _PersonStripChip(QFrame):
     ) -> None:
         super().__init__(parent)
         self._person_id = person_id
-        self.setProperty("card", "interactive")
+        self.setProperty("interactive", "subtle")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setFixedSize(108, 128)
+        self.setMinimumWidth(88)
+        self.setMaximumWidth(104)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 10, 8, 8)
+        layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(4)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
-        avatar = AvatarLabel(56)
+        avatar = AvatarLabel(64)
         avatar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        avatar.set_image_path(thumb_path)
-        layout.addWidget(avatar, alignment=Qt.AlignmentFlag.AlignCenter)
+        avatar.set_person(thumb_path, name)
+        layout.addWidget(avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-        name_lbl = QLabel(name)
-        name_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        name_lbl.setStyleSheet("font-size: 12px; font-weight: 600;")
-        name_lbl.setWordWrap(False)
+        name_lbl = ElidedLabel(name, Qt.TextElideMode.ElideRight)
+        name_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        name_lbl.setStyleSheet("font-size: 13px; font-weight: 500;")
         name_lbl.setToolTip(name)
         name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(name_lbl)
 
         count_lbl = QLabel(f"{count} photo{'s' if count != 1 else ''}")
         count_lbl.setProperty("role", "caption")
-        count_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        count_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         count_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(count_lbl)
 
@@ -109,90 +221,8 @@ class _PersonStripChip(QFrame):
         super().keyPressEvent(event)
 
 
-class _RecentThumbTile(QFrame):
-    """Small rounded thumbnail tile for the Dashboard Recently Added strip."""
-
-    clicked = Signal()
-
-    def __init__(
-        self,
-        thumb_path: Optional[str],
-        tooltip: str,
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setProperty("card", "interactive")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setFixedSize(_RECENT_THUMB_SIZE + 8, _RECENT_THUMB_SIZE + 8)
-        self.setToolTip(tooltip)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        self._img_lbl = QLabel()
-        self._img_lbl.setFixedSize(_RECENT_THUMB_SIZE, _RECENT_THUMB_SIZE)
-        self._img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._img_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout.addWidget(self._img_lbl)
-
-        self._load_thumb(thumb_path)
-
-    def _load_thumb(self, thumb_path: Optional[str]) -> None:
-        if thumb_path and Path(thumb_path).is_file():
-            cache_key = f"recent:{_RECENT_THUMB_SIZE}:{thumb_path}"
-            pm = QPixmapCache.find(cache_key)
-            if pm is None or pm.isNull():
-                raw = QPixmap(thumb_path)
-                if not raw.isNull():
-                    pm = self._rounded_crop(raw, _RECENT_THUMB_SIZE, 8)
-                    QPixmapCache.insert(cache_key, pm)
-            if pm is not None and not pm.isNull():
-                self._img_lbl.setPixmap(pm)
-                return
-
-        t = get_theme_manager().tokens
-        self._img_lbl.setPixmap(get_icon_pixmap("photos", 24, t.icon_muted))
-
-    @staticmethod
-    def _rounded_crop(src: QPixmap, size: int, radius: int) -> QPixmap:
-        scaled = src.scaled(
-            size,
-            size,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        cx = max(0, (scaled.width() - size) // 2)
-        cy = max(0, (scaled.height() - size) // 2)
-        cropped = scaled.copy(cx, cy, size, size)
-
-        out = QPixmap(size, size)
-        out.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(out)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        path = QPainterPath()
-        path.addRoundedRect(0, 0, size, size, radius, radius)
-        painter.setClipPath(path)
-        painter.drawPixmap(0, 0, cropped)
-        painter.end()
-        return out
-
-    def mouseReleaseEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
-            self.clicked.emit()
-        super().mouseReleaseEvent(event)
-
-    def keyPressEvent(self, event) -> None:
-        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
-            self.clicked.emit()
-            return
-        super().keyPressEvent(event)
-
-
 class DashboardPage(QWidget):
-    """Home Dashboard page with hero card, progress card, stats, quick actions, and strips."""
+    """Home page: single scroll area containing status row, People strip, and virtualized photo grid."""
 
     select_folder_requested = Signal()
     scan_requested = Signal()
@@ -205,11 +235,10 @@ class DashboardPage(QWidget):
         self._mw = main_window
         self._is_scanning = False
         self._recent_rows: List[Any] = []
+        self._person_chips: List[_PersonItem] = []
 
         self._build_ui()
-        tm = get_theme_manager()
-        tm.theme_changed.connect(self._on_theme_changed)
-        self._on_theme_changed(tm.tokens)
+        get_theme_manager().theme_changed.connect(self._on_theme_changed)
         self.refresh()
 
     # ==================================================================
@@ -217,499 +246,358 @@ class DashboardPage(QWidget):
     # ==================================================================
 
     def _build_ui(self) -> None:
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        outer.addWidget(scroll)
+        # First-run empty state (shown when no folder is selected)
+        self._first_run_empty = EmptyStateWidget(
+            "Choose a photo folder to organize your photos and people on this computer.",
+            "Choose photo folder",
+        )
+        self._first_run_empty.action_triggered.connect(self.select_folder_requested.emit)
+        root.addWidget(self._first_run_empty, stretch=1)
 
-        body = QWidget()
-        self._body_layout = QVBoxLayout(body)
-        self._body_layout.setContentsMargins(24, 16, 24, 20)
-        self._body_layout.setSpacing(12)
-        scroll.setWidget(body)
+        # Single outer scroll area for the entire Home page when a folder is selected
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        root.addWidget(self._scroll, stretch=1)
 
-        # Page Header
-        header_row = QHBoxLayout()
-        page_title = QLabel("Home")
-        page_title.setProperty("role", "pageTitle")
-        header_row.addWidget(page_title)
-        header_row.addStretch(1)
+        self._body = QWidget()
+        self._body_layout = QVBoxLayout(self._body)
+        self._body_layout.setContentsMargins(24, 18, 24, 24)
+        self._body_layout.setSpacing(18)
+        self._scroll.setWidget(self._body)
 
-        privacy_badge = QLabel("Offline & Private")
-        privacy_badge.setProperty("pill", "neutral")
-        privacy_badge.setToolTip("All photo scanning and face recognition runs locally on your PC")
-        header_row.addWidget(privacy_badge)
-        self._body_layout.addLayout(header_row)
+        # 1. Slim Status Section (no card wrapper)
+        self._build_status_section()
 
-        # 1. Hero Card
-        self._build_hero_card()
+        divider = QFrame()
+        divider.setObjectName("SectionDivider")
+        divider.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        divider.setFrameShape(QFrame.Shape.NoFrame)
+        divider.setFixedHeight(1)
+        self._body_layout.addWidget(divider)
 
-        # 2. Scan Progress Card (hidden when idle)
-        self._build_progress_card()
+        # 2. People Section (borderless circular avatars)
+        self._build_people_section()
 
-        # 3. Stat Cards Row
-        stats_row = QHBoxLayout()
-        stats_row.setSpacing(12)
-        self._stat_photos = StatCard("photos", "Photos", "0")
-        self._stat_photos.clicked.connect(lambda: self.navigate_requested.emit("photos"))
-        stats_row.addWidget(self._stat_photos, stretch=1)
-
-        self._stat_people = StatCard("people", "People", "0")
-        self._stat_people.clicked.connect(lambda: self.navigate_requested.emit("people"))
-        stats_row.addWidget(self._stat_people, stretch=1)
-
-        self._stat_albums = StatCard("albums", "Albums", "0")
-        self._stat_albums.clicked.connect(lambda: self.navigate_requested.emit("albums"))
-        stats_row.addWidget(self._stat_albums, stretch=1)
-
-        self._stat_favorites = StatCard("favorites", "Favorites", "0")
-        self._stat_favorites.clicked.connect(lambda: self.navigate_requested.emit("favorites"))
-        stats_row.addWidget(self._stat_favorites, stretch=1)
-        self._body_layout.addLayout(stats_row)
-
-        # 4. Quick Actions Row
-        qa_card = GlassCard("glass")
-        qa_outer = QHBoxLayout(qa_card)
-        qa_outer.setContentsMargins(16, 10, 16, 10)
-        qa_outer.setSpacing(10)
-
-        qa_label = QLabel("Quick actions")
-        qa_label.setProperty("role", "sectionTitle")
-        qa_outer.addWidget(qa_label)
-        qa_outer.addSpacing(4)
-
-        self._qa_review_btn = QPushButton("Review people")
-        self._qa_review_btn.setToolTip("Review and organize discovered people")
-        self._qa_review_btn.clicked.connect(lambda: self.navigate_requested.emit("people"))
-        qa_outer.addWidget(self._qa_review_btn)
-
-        self._qa_similar_btn = QPushButton("Find similar")
-        self._qa_similar_btn.setToolTip("Find matching faces across your library")
-        self._qa_similar_btn.clicked.connect(lambda: self.navigate_requested.emit("similar"))
-        qa_outer.addWidget(self._qa_similar_btn)
-
-        self._qa_album_btn = QPushButton("Create album")
-        self._qa_album_btn.setToolTip("Create a custom album or browse smart albums")
-        self._qa_album_btn.clicked.connect(lambda: self.navigate_requested.emit("albums"))
-        qa_outer.addWidget(self._qa_album_btn)
-
-        self._qa_export_btn = QPushButton("Export")
-        self._qa_export_btn.setToolTip("Export organized folders to disk")
-        self._qa_export_btn.clicked.connect(lambda: self.navigate_requested.emit("export"))
-        qa_outer.addWidget(self._qa_export_btn)
-
-        qa_outer.addStretch(1)
-        self._body_layout.addWidget(qa_card)
-
-        # 5. People Strip
-        self._build_people_strip()
-
-        # 6. Recently Added Strip
-        self._build_recent_strip()
+        # 3. Recently Added Section (real virtualized photo grid)
+        self._build_recent_section()
 
         self._body_layout.addStretch(1)
 
-    def _build_hero_card(self) -> None:
-        self._hero_card = GlassCard("hero")
-        hero_layout = QHBoxLayout(self._hero_card)
-        hero_layout.setContentsMargins(20, 16, 20, 16)
-        hero_layout.setSpacing(16)
+    def _build_status_section(self) -> None:
+        status_wrap = QWidget()
+        s_layout = QVBoxLayout(status_wrap)
+        s_layout.setContentsMargins(0, 0, 0, 0)
+        s_layout.setSpacing(6)
 
-        self._hero_icon_box = QLabel()
-        self._hero_icon_box.setFixedSize(52, 52)
-        self._hero_icon_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        hero_layout.addWidget(self._hero_icon_box, alignment=Qt.AlignmentFlag.AlignVCenter)
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(4)
-
-        self._hero_title = QLabel("Choose a photo folder to get started")
-        self._hero_title.setProperty("role", "pageTitle")
-        self._hero_title.setWordWrap(True)
-        self._hero_title.setMinimumWidth(0)
-        text_col.addWidget(self._hero_title)
-
-        self._hero_subtitle = QLabel(
-            "Everything stays 100% offline and private on your computer — your photos are never uploaded or altered."
-        )
-        self._hero_subtitle.setProperty("role", "secondary")
-        self._hero_subtitle.setWordWrap(True)
-        self._hero_subtitle.setMinimumWidth(0)
-        text_col.addWidget(self._hero_subtitle)
-
-        self._hero_path_label = QLabel("")
-        self._hero_path_label.setProperty("role", "caption")
-        self._hero_path_label.setWordWrap(True)
-        self._hero_path_label.setMinimumWidth(0)
-        self._hero_path_label.setVisible(False)
-        text_col.addWidget(self._hero_path_label)
-
-        hero_layout.addLayout(text_col, stretch=1)
-
-        btn_col = QHBoxLayout()
-        btn_col.setSpacing(8)
-
-        self._hero_change_btn = QPushButton("Change folder")
-        self._hero_change_btn.setToolTip("Choose a different photo folder")
-        self._hero_change_btn.clicked.connect(self.select_folder_requested.emit)
-        self._hero_change_btn.setVisible(False)
-        btn_col.addWidget(self._hero_change_btn)
-
-        self._hero_primary_btn = QPushButton("Select Folder")
-        self._hero_primary_btn.setProperty("variant", "primary")
-        self._hero_primary_btn.setMinimumHeight(40)
-        self._hero_primary_btn.clicked.connect(self._on_hero_primary_clicked)
-        btn_col.addWidget(self._hero_primary_btn)
-
-        hero_layout.addLayout(btn_col)
-        self._body_layout.addWidget(self._hero_card)
-
-    def _build_progress_card(self) -> None:
-        self._progress_card = GlassCard("glass")
-        self._progress_card.setVisible(False)
-        p_layout = QVBoxLayout(self._progress_card)
-        p_layout.setContentsMargins(20, 16, 20, 16)
-        p_layout.setSpacing(10)
-
+        # Top line: folder path ... Change + primary action
         top_row = QHBoxLayout()
-        self._stage_title_lbl = QLabel("Stage 1/4: Scanning photos")
-        self._stage_title_lbl.setProperty("role", "sectionTitle")
-        top_row.addWidget(self._stage_title_lbl)
-        top_row.addStretch(1)
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
 
-        self._progress_stats_lbl = QLabel("0 / 0 · 0%")
-        self._progress_stats_lbl.setProperty("role", "caption")
-        top_row.addWidget(self._progress_stats_lbl)
+        self._folder_label = ElidedLabel("", Qt.TextElideMode.ElideMiddle)
+        self._folder_label.setProperty("role", "caption")
+        top_row.addWidget(self._folder_label, stretch=1)
 
-        self._progress_cancel_btn = QPushButton("Cancel")
-        self._progress_cancel_btn.setProperty("variant", "danger")
-        self._progress_cancel_btn.clicked.connect(self.cancel_requested.emit)
-        top_row.addWidget(self._progress_cancel_btn)
-        p_layout.addLayout(top_row)
+        self._change_btn = QPushButton("Change")
+        self._change_btn.setProperty("variant", "link")
+        self._change_btn.setToolTip("Choose a different photo folder")
+        self._change_btn.clicked.connect(self.select_folder_requested.emit)
+        top_row.addWidget(self._change_btn)
 
-        self._stepper = StageStepper()
-        p_layout.addWidget(self._stepper)
+        self._primary_btn = QPushButton("Scan")
+        self._primary_btn.setProperty("variant", "primary")
+        self._primary_btn.clicked.connect(self._on_primary_clicked)
+        top_row.addWidget(self._primary_btn)
+
+        s_layout.addLayout(top_row)
+
+        # Idle summary line (muted secondary text)
+        self._summary_label = QLabel("")
+        self._summary_label.setProperty("role", "caption")
+        self._summary_label.setWordWrap(True)
+        s_layout.addWidget(self._summary_label)
+
+        # Scanning expansion (visible ONLY while scanning)
+        self._scan_area = QWidget()
+        scan_layout = QVBoxLayout(self._scan_area)
+        scan_layout.setContentsMargins(0, 4, 0, 0)
+        scan_layout.setSpacing(6)
+
+        # Plain-text stage names + status text + text-style Cancel
+        scan_top = QHBoxLayout()
+        scan_top.setContentsMargins(0, 0, 0, 0)
+        scan_top.setSpacing(10)
+
+        self._scan_detail_label = ElidedLabel("Scanning photos", Qt.TextElideMode.ElideRight)
+        self._scan_detail_label.setProperty("role", "caption")
+        scan_top.addWidget(self._scan_detail_label, stretch=1)
+
+        self._stages_label = QLabel("")
+        self._stages_label.setProperty("role", "caption")
+        scan_top.addWidget(self._stages_label)
+
+        self._cancel_btn = QPushButton("Cancel")
+        self._cancel_btn.setProperty("variant", "link")
+        self._cancel_btn.clicked.connect(self.cancel_requested.emit)
+        scan_top.addWidget(self._cancel_btn)
+
+        scan_layout.addLayout(scan_top)
 
         self._progress_bar = QProgressBar()
         self._progress_bar.setRange(0, 0)
-        p_layout.addWidget(self._progress_bar)
+        scan_layout.addWidget(self._progress_bar)
 
-        self._progress_detail_lbl = QLabel("Preparing...")
-        self._progress_detail_lbl.setProperty("role", "caption")
-        p_layout.addWidget(self._progress_detail_lbl)
+        self._scan_area.setVisible(False)
+        s_layout.addWidget(self._scan_area)
 
-        self._body_layout.addWidget(self._progress_card)
+        self._body_layout.addWidget(status_wrap)
 
-    def _build_people_strip(self) -> None:
-        section = GlassCard("glass")
-        s_layout = QVBoxLayout(section)
-        s_layout.setContentsMargins(16, 14, 16, 14)
-        s_layout.setSpacing(10)
+    def _build_people_section(self) -> None:
+        self._people_section = QWidget()
+        p_layout = QVBoxLayout(self._people_section)
+        p_layout.setContentsMargins(0, 0, 0, 0)
+        p_layout.setSpacing(10)
 
         hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
         title = QLabel("People")
         title.setProperty("role", "sectionTitle")
         hdr.addWidget(title)
         hdr.addStretch(1)
 
-        self._people_view_all_btn = QPushButton("View all")
-        self._people_view_all_btn.setProperty("variant", "ghost")
-        self._people_view_all_btn.clicked.connect(lambda: self.navigate_requested.emit("people"))
-        hdr.addWidget(self._people_view_all_btn)
-        s_layout.addLayout(hdr)
+        self._people_view_all = QPushButton("View all")
+        self._people_view_all.setProperty("variant", "link")
+        self._people_view_all.clicked.connect(lambda: self.navigate_requested.emit("people"))
+        hdr.addWidget(self._people_view_all)
+        p_layout.addLayout(hdr)
 
-        self._people_scroll = QScrollArea()
-        self._people_scroll.setWidgetResizable(True)
-        self._people_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._people_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self._people_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self._people_scroll.setMinimumWidth(0)
-        self._people_scroll.setFixedHeight(144)
-
-        self._people_row_host = QWidget()
-        self._people_row = QHBoxLayout(self._people_row_host)
-        self._people_row.setContentsMargins(2, 2, 2, 2)
-        self._people_row.setSpacing(10)
+        self._people_row_widget = QWidget()
+        self._people_row = QHBoxLayout(self._people_row_widget)
+        self._people_row.setContentsMargins(0, 0, 0, 0)
+        self._people_row.setSpacing(6)
         self._people_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self._people_scroll.setWidget(self._people_row_host)
-        s_layout.addWidget(self._people_scroll)
+        p_layout.addWidget(self._people_row_widget)
 
-        self._people_empty = EmptyStateWidget(
-            "people",
-            "No people grouped yet",
-            "Scan a photo folder to automatically detect faces and group them into people.",
-        )
-        self._people_empty.setVisible(False)
-        s_layout.addWidget(self._people_empty)
+        self._people_empty_lbl = QLabel("No people grouped yet.")
+        self._people_empty_lbl.setProperty("role", "caption")
+        self._people_empty_lbl.setVisible(False)
+        p_layout.addWidget(self._people_empty_lbl)
 
-        self._body_layout.addWidget(section)
+        self._body_layout.addWidget(self._people_section)
 
-    def _build_recent_strip(self) -> None:
-        section = GlassCard("glass")
-        s_layout = QVBoxLayout(section)
-        s_layout.setContentsMargins(16, 14, 16, 14)
-        s_layout.setSpacing(10)
+    def _build_recent_section(self) -> None:
+        self._recent_section = QWidget()
+        r_layout = QVBoxLayout(self._recent_section)
+        r_layout.setContentsMargins(0, 0, 0, 0)
+        r_layout.setSpacing(10)
 
         hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
         title = QLabel("Recently added")
         title.setProperty("role", "sectionTitle")
         hdr.addWidget(title)
         hdr.addStretch(1)
 
-        self._recent_view_all_btn = QPushButton("View all")
-        self._recent_view_all_btn.setProperty("variant", "ghost")
-        self._recent_view_all_btn.clicked.connect(lambda: self.navigate_requested.emit("photos"))
-        hdr.addWidget(self._recent_view_all_btn)
-        s_layout.addLayout(hdr)
+        self._recent_view_all = QPushButton("View all")
+        self._recent_view_all.setProperty("variant", "link")
+        self._recent_view_all.clicked.connect(lambda: self.navigate_requested.emit("photos"))
+        hdr.addWidget(self._recent_view_all)
+        r_layout.addLayout(hdr)
 
-        self._recent_scroll = QScrollArea()
-        self._recent_scroll.setWidgetResizable(True)
-        self._recent_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._recent_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self._recent_scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self._recent_scroll.setMinimumWidth(0)
-        self._recent_scroll.setFixedHeight(_RECENT_THUMB_SIZE + 22)
-
-        self._recent_row_host = QWidget()
-        self._recent_row = QHBoxLayout(self._recent_row_host)
-        self._recent_row.setContentsMargins(2, 2, 2, 2)
-        self._recent_row.setSpacing(10)
-        self._recent_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        self._recent_scroll.setWidget(self._recent_row_host)
-        s_layout.addWidget(self._recent_scroll)
-
-        self._recent_empty = EmptyStateWidget(
-            "photos",
-            "No photos scanned yet",
-            "Select a folder and start a scan to see your newest photos right here.",
+        self._recent_grid = _EmbeddedPhotoGrid()
+        self._recent_grid.photo_activated.connect(
+            lambda row: self.photo_activated.emit(row, self._recent_rows)
         )
-        self._recent_empty.setVisible(False)
-        s_layout.addWidget(self._recent_empty)
+        r_layout.addWidget(self._recent_grid)
 
-        self._body_layout.addWidget(section)
+        self._recent_empty_lbl = QLabel("No photos scanned yet.")
+        self._recent_empty_lbl.setProperty("role", "caption")
+        self._recent_empty_lbl.setVisible(False)
+        r_layout.addWidget(self._recent_empty_lbl)
+
+        self._body_layout.addWidget(self._recent_section)
 
     # ==================================================================
-    # Data Refresh & State Updates
+    # State & Data Refresh
     # ==================================================================
 
-    def _on_hero_primary_clicked(self) -> None:
+    def _on_primary_clicked(self) -> None:
         if self._is_scanning:
             self.cancel_requested.emit()
-        elif self._mw.photo_folder is None:
-            self.select_folder_requested.emit()
         else:
             self.scan_requested.emit()
 
     def set_scanning_state(self, scanning: bool) -> None:
         self._is_scanning = scanning
-        self._progress_card.setVisible(scanning)
-        self._hero_change_btn.setEnabled(not scanning)
-        self._update_hero()
+        self._scan_area.setVisible(scanning)
+        self._summary_label.setVisible(not scanning)
+        self._primary_btn.setVisible(not scanning)
+        self._change_btn.setEnabled(not scanning)
 
     def update_scan_progress(
-        self, stage_num: int, stage_title: str, done: int, total: int, detail: str
+        self, stage_num: int, stage_title: str, done: int, total: int, eta_text: str
     ) -> None:
-        self._stage_title_lbl.setText(f"Stage {stage_num}/4: {stage_title}")
-        self._stepper.set_stage(stage_num)
+        t = get_theme_manager().tokens
+        parts = []
+        for idx, name in enumerate(_STAGE_NAMES, start=1):
+            if idx == stage_num:
+                parts.append(f'<span style="color:{t.text_primary};font-weight:600;">{name}</span>')
+            else:
+                parts.append(name)
+        self._stages_label.setText(" · ".join(parts))
 
         if total > 0:
             self._progress_bar.setRange(0, total)
             self._progress_bar.setValue(done)
-            pct = int(round((done / total) * 100))
-            self._progress_stats_lbl.setText(f"{done:,} / {total:,} · {pct}%")
+            msg = f"{stage_title} · {done:,} of {total:,}"
+            if eta_text:
+                msg = f"{msg} · {eta_text}"
         else:
             self._progress_bar.setRange(0, 0)
-            self._progress_stats_lbl.setText("Working...")
-
-        self._progress_detail_lbl.setText(detail)
+            msg = f"{stage_title}..."
+        self._scan_detail_label.setText(msg)
 
     def on_folder_changed(self) -> None:
-        self._clear_layout_widgets(self._people_row)
-        self._clear_layout_widgets(self._recent_row)
+        self._clear_people_row()
+        self._recent_grid.setModel(None)
         self._recent_rows = []
         self.refresh()
 
     def on_hide(self) -> None:
-        """Release strip widgets when navigating away so RAM stays minimal."""
-        self._clear_layout_widgets(self._recent_row)
+        """Release grid model when navigating away from Home to save RAM."""
+        self._recent_grid.setModel(None)
         self._recent_rows = []
+        self._recent_grid.sync_height(0)
 
     def refresh(self) -> None:
-        self._update_hero()
-        self._refresh_stats_and_strips()
+        photo_folder = self._mw.photo_folder
+        has_folder = photo_folder is not None
+        self._first_run_empty.setVisible(not has_folder)
+        self._scroll.setVisible(has_folder)
 
-    def _update_hero(self) -> None:
+        if not has_folder:
+            return
+
+        self._update_status_row()
+        self._load_people_and_recent()
+        self._relayout_responsive()
+
+    def _update_status_row(self) -> None:
         photo_folder = self._mw.photo_folder
         state = self._mw.library_state
 
-        if photo_folder is None:
-            self._hero_title.setText("Choose a photo folder to get started")
-            self._hero_subtitle.setText(
-                "Everything stays 100% offline and private on your computer — your photos are never uploaded or altered."
-            )
-            self._hero_path_label.setVisible(False)
-            self._hero_change_btn.setVisible(False)
-            self._hero_primary_btn.setText("Select Folder")
-            self._hero_primary_btn.setProperty("variant", "primary")
-            self._refresh_btn_style(self._hero_primary_btn)
-            return
-
-        self._hero_path_label.setText(f"Folder: {photo_folder}")
-        self._hero_path_label.setVisible(True)
-        self._hero_change_btn.setVisible(True)
+        self._folder_label.setText(str(photo_folder))
+        self._folder_label.setToolTip(str(photo_folder))
 
         total = state.get("total", 0)
         faces = state.get("faces", 0)
         persons = state.get("persons", 0)
 
         if total > 0:
-            self._hero_title.setText(
-                f"Library: {total:,} photos · {faces:,} faces · {persons:,} people"
+            self._summary_label.setText(
+                f"{total:,} photo{'s' if total != 1 else ''} · "
+                f"{faces:,} face{'s' if faces != 1 else ''} · "
+                f"{persons:,} {'person' if persons == 1 else 'people'}"
             )
         else:
-            self._hero_title.setText("Folder ready to scan")
+            self._summary_label.setText("Folder not scanned yet")
 
         has_work = (
             state.get("pending", 0) > 0
             or state.get("needs_detection", 0) > 0
             or state.get("unassigned", 0) > 0
         )
-
-        if self._is_scanning:
-            self._hero_subtitle.setText("Scan is running in the background — your library stays safe.")
-            self._hero_primary_btn.setText("Cancel")
-            self._hero_primary_btn.setProperty("variant", "danger")
-        elif total == 0:
-            self._hero_subtitle.setText(
-                "Click Start scan to index your photos and group faces locally."
-            )
-            self._hero_primary_btn.setText("Start scan")
-            self._hero_primary_btn.setProperty("variant", "primary")
+        if total == 0:
+            self._primary_btn.setText("Scan")
         elif has_work:
-            self._hero_subtitle.setText(
-                "Previous scan was paused. Resume to pick up right where you left off."
-            )
-            self._hero_primary_btn.setText("Resume")
-            self._hero_primary_btn.setProperty("variant", "primary")
+            self._primary_btn.setText("Resume")
         else:
-            self._hero_subtitle.setText(
-                "All scanned photos are organized. Re-scan anytime to pick up new photos."
-            )
-            self._hero_primary_btn.setText("Re-scan")
-            self._hero_primary_btn.setProperty("variant", "primary")
+            self._primary_btn.setText("Re-scan")
 
-        self._refresh_btn_style(self._hero_primary_btn)
-
-    def _refresh_stats_and_strips(self) -> None:
+    def _load_people_and_recent(self) -> None:
         data_folder = self._mw.data_folder
         store = self._mw.collections_store
-        state = self._mw.library_state
+
+        self._clear_people_row()
 
         if data_folder is None or not (data_folder / "library.db").is_file():
-            self._stat_photos.set_value("0")
-            self._stat_people.set_value("0")
-            self._stat_albums.set_value("0")
-            self._stat_favorites.set_value("0")
-            self._populate_people_strip([])
-            self._populate_recent_strip([])
+            self._people_row_widget.setVisible(False)
+            self._people_empty_lbl.setVisible(True)
+            self._people_view_all.setVisible(False)
+
+            self._recent_grid.setModel(None)
+            self._recent_grid.setVisible(False)
+            self._recent_empty_lbl.setVisible(True)
+            self._recent_view_all.setVisible(False)
+            self._recent_rows = []
             return
 
-        db_path = data_folder / "library.db"
         try:
-            with Database(db_path) as db:
+            with Database(data_folder / "library.db") as db:
                 all_images = db.get_all_images_with_thumbs()
                 all_persons = db.get_all_persons()
                 visible_persons, _hidden = store.filter_visible_persons(all_persons)
 
-                person_cards = []
-                for p in visible_persons[:_PEOPLE_STRIP_LIMIT]:
+                for p in visible_persons[:16]:
                     thumb = None
                     if p["cover_face_id"]:
                         face = db.get_face_by_id(p["cover_face_id"])
                         if face:
                             thumb = face["thumb_path"]
-                    person_cards.append((p["id"], p["display_name"], p["face_count"], thumb))
+                    chip = _PersonItem(p["id"], p["display_name"], p["face_count"], thumb)
+                    chip.clicked.connect(lambda _pid: self.navigate_requested.emit("people"))
+                    self._person_chips.append(chip)
+                    self._people_row.addWidget(chip)
 
-                # Smart albums present + custom albums
-                smart_count = 0
-                if db.get_group_photos():
-                    smart_count += 1
-                if db.get_unknown_faces():
-                    smart_count += 1
-                if db.get_text_and_docs():
-                    smart_count += 1
-                album_count = smart_count + len(store.list_albums())
-                fav_count = store.favorite_count(all_images)
+            has_people = len(self._person_chips) > 0
+            self._people_row_widget.setVisible(has_people)
+            self._people_empty_lbl.setVisible(not has_people)
+            self._people_view_all.setVisible(has_people)
 
-            self._stat_photos.set_value(f"{state.get('total', len(all_images)):,}")
-            self._stat_people.set_value(f"{len(visible_persons):,}")
-            self._stat_albums.set_value(f"{album_count:,}")
-            self._stat_favorites.set_value(f"{fav_count:,}")
-
-            self._populate_people_strip(person_cards)
-            recent = list(reversed(all_images[-_RECENT_STRIP_LIMIT:]))
-            self._populate_recent_strip(recent)
+            # Newest photos first in virtualized grid
+            self._recent_rows = list(reversed(all_images))
+            has_photos = len(self._recent_rows) > 0
+            self._recent_grid.setVisible(has_photos)
+            self._recent_empty_lbl.setVisible(not has_photos)
+            self._recent_view_all.setVisible(has_photos)
+            if has_photos:
+                self._recent_grid.setModel(PhotoGridModel(self._recent_rows, _HOME_GRID_THUMB))
+            else:
+                self._recent_grid.setModel(None)
         except Exception:
-            log.exception("Failed to refresh dashboard data")
+            log.exception("Failed loading Home dashboard data")
 
-    def _populate_people_strip(self, person_cards: list) -> None:
-        self._clear_layout_widgets(self._people_row)
-        has_people = len(person_cards) > 0
-        self._people_scroll.setVisible(has_people)
-        self._people_empty.setVisible(not has_people)
-        if not has_people:
-            return
-
-        for pid, name, count, thumb in person_cards:
-            chip = _PersonStripChip(pid, name, count, thumb)
-            chip.clicked.connect(lambda _pid: self.navigate_requested.emit("people"))
-            self._people_row.addWidget(chip)
-
-    def _populate_recent_strip(self, recent_rows: List[Any]) -> None:
-        self._clear_layout_widgets(self._recent_row)
-        self._recent_rows = recent_rows
-        has_photos = len(recent_rows) > 0
-        self._recent_scroll.setVisible(has_photos)
-        self._recent_empty.setVisible(not has_photos)
-        if not has_photos:
-            return
-
-        for row in recent_rows:
-            title = Path(row["path"]).name if row["path"] else "Photo"
-            tile = _RecentThumbTile(row["thumb_path"], title)
-            tile.clicked.connect(
-                lambda r=row: self.photo_activated.emit(r, self._recent_rows)
-            )
-            self._recent_row.addWidget(tile)
-
-    @staticmethod
-    def _clear_layout_widgets(layout: QHBoxLayout) -> None:
-        while layout.count():
-            item = layout.takeAt(0)
+    def _clear_people_row(self) -> None:
+        self._person_chips.clear()
+        while self._people_row.count():
+            item = self._people_row.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
 
-    @staticmethod
-    def _refresh_btn_style(btn: QPushButton) -> None:
-        btn.style().unpolish(btn)
-        btn.style().polish(btn)
+    def _relayout_responsive(self) -> None:
+        avail_w = max(240, self._scroll.viewport().width() - 48)
+        # Fit whole people items cleanly without half-clipping or horizontal scrollbar
+        if self._person_chips:
+            item_slot = 98
+            max_visible = max(1, (avail_w + 6) // item_slot)
+            for idx, chip in enumerate(self._person_chips):
+                chip.setVisible(idx < max_visible)
 
-    def _on_theme_changed(self, t: ThemeTokens) -> None:
-        self._hero_icon_box.setStyleSheet(
-            f"background-color: {t.accent_soft}; "
-            f"border: 1px solid {t.accent_border}; "
-            "border-radius: 14px;"
-        )
-        self._hero_icon_box.setPixmap(get_icon_pixmap("shield", 24, t.accent))
+        if self._recent_grid.isVisible():
+            self._recent_grid.sync_height(avail_w)
 
-        self._qa_review_btn.setIcon(get_icon("people", 15, t.icon_primary))
-        self._qa_similar_btn.setIcon(get_icon("similar", 15, t.icon_primary))
-        self._qa_album_btn.setIcon(get_icon("plus", 15, t.icon_primary))
-        self._qa_export_btn.setIcon(get_icon("export", 15, t.icon_primary))
-        self._hero_change_btn.setIcon(get_icon("folder", 15, t.icon_primary))
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._relayout_responsive()
+
+    def _on_theme_changed(self, _tokens: ThemeTokens) -> None:
+        if self._recent_grid.isVisible():
+            self._recent_grid.viewport().update()

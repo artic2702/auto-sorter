@@ -64,19 +64,22 @@ def test_photo_folder_switch_updates_data_folder_and_labels(tmp_path):
     folder_b.mkdir()
 
     window = MainWindow()
+    home = window._pages["home"]
 
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_a)):
         window._pick_photo_folder()
 
     assert window._photo_folder == folder_a
     assert window._data_folder == folder_a / ".autosorter"
-    assert window._topbar_scan_btn.text() == "Start scan"
+    assert home._folder_label.fullText() == str(folder_a)
+    assert home._primary_btn.text() == "Scan"
 
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_b)):
         window._pick_photo_folder()
 
     assert window._photo_folder == folder_b
     assert window._data_folder == folder_b / ".autosorter"
+    assert home._folder_label.fullText() == str(folder_b)
     window.close()
     app.processEvents()
 
@@ -124,20 +127,23 @@ def test_switching_from_populated_to_empty_folder_clears_views(tmp_path):
 
     window = MainWindow()
     window.show()
+    home = window._pages["home"]
 
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_a)):
         window._pick_photo_folder()
 
     assert window.library_state["total"] == 4
     assert window.library_state["persons"] == 2
-    assert "4 photos" in window._status_pill.text()
+    assert window._nav_rows["photos"]._count_lbl.text() == "4"
+    assert home._recent_grid.isVisible() is True
 
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_b)):
         window._pick_photo_folder()
 
     assert window.library_state == {}
-    assert window._topbar_scan_btn.text() == "Start scan"
-    assert window._status_pill.text() == "Ready to scan"
+    assert window._nav_rows["photos"]._count_lbl.isVisible() is False
+    assert home._recent_grid.isVisible() is False
+    assert home._primary_btn.text() == "Scan"
     window.close()
     app.processEvents()
 
