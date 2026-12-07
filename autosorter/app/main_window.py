@@ -419,11 +419,9 @@ class MainWindow(QMainWindow):
         return page
 
     def _build_photos_page(self) -> QWidget:
-        return _LazyPlaceholderPage(
-            "All scanned photos will appear here.",
-            "Go to Home",
-            lambda: self.navigate_to("home"),
-        )
+        from autosorter.app.photos_page import PhotosPage
+
+        return PhotosPage(self)
 
     def _build_people_page(self) -> QWidget:
         return _LazyPlaceholderPage(
@@ -447,11 +445,9 @@ class MainWindow(QMainWindow):
         )
 
     def _build_favorites_page(self) -> QWidget:
-        return _LazyPlaceholderPage(
-            "Photos you mark as favorites will appear here.",
-            "Go to Home",
-            lambda: self.navigate_to("home"),
-        )
+        from autosorter.app.photos_page import FavoritesPage
+
+        return FavoritesPage(self)
 
     def _build_export_page(self) -> QWidget:
         return _LazyPlaceholderPage(
