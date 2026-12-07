@@ -85,6 +85,9 @@ class ThemeTokens:
     scrollbar_idle: str
     scrollbar_hover: str
 
+    # Progress bar track
+    progress_track: str
+
 
 DARK_TOKENS = ThemeTokens(
     name="dark",
@@ -92,11 +95,11 @@ DARK_TOKENS = ThemeTokens(
     bg_content="#1c1c1e",
     bg_sidebar="#232326",
     bg_elevated="#2c2c30",
-    bg_hover="rgba(255, 255, 255, 0.06)",
-    bg_pressed="rgba(255, 255, 255, 0.10)",
-    bg_avatar_fallback="#3a3a40",
+    bg_hover="rgba(255, 255, 255, 0.07)",
+    bg_pressed="rgba(255, 255, 255, 0.11)",
+    bg_avatar_fallback="#3f3f46",
     border_hairline="rgba(255, 255, 255, 0.08)",
-    border_control="rgba(255, 255, 255, 0.13)",
+    border_control="rgba(255, 255, 255, 0.14)",
     text_primary="#f3f3f4",
     text_secondary="#a8a8b0",
     text_disabled="#5e5e66",
@@ -108,8 +111,9 @@ DARK_TOKENS = ThemeTokens(
     success="#22c55e",
     warning="#f59e0b",
     danger="#ef4444",
-    scrollbar_idle="rgba(255, 255, 255, 0.12)",
-    scrollbar_hover="rgba(255, 255, 255, 0.28)",
+    scrollbar_idle="rgba(255, 255, 255, 0.14)",
+    scrollbar_hover="rgba(255, 255, 255, 0.30)",
+    progress_track="rgba(255, 255, 255, 0.12)",
 )
 
 LIGHT_TOKENS = ThemeTokens(
@@ -118,13 +122,13 @@ LIGHT_TOKENS = ThemeTokens(
     bg_content="#f6f6f7",
     bg_sidebar="#ededf0",
     bg_elevated="#ffffff",
-    bg_hover="rgba(24, 24, 27, 0.05)",
-    bg_pressed="rgba(24, 24, 27, 0.09)",
-    bg_avatar_fallback="#d8d8de",
+    bg_hover="rgba(24, 24, 27, 0.06)",
+    bg_pressed="rgba(24, 24, 27, 0.10)",
+    bg_avatar_fallback="#c4c4cc",
     border_hairline="rgba(24, 24, 27, 0.08)",
-    border_control="rgba(24, 24, 27, 0.14)",
+    border_control="rgba(24, 24, 27, 0.15)",
     text_primary="#18181b",
-    text_secondary="#5c5c64",
+    text_secondary="#52525b",
     text_disabled="#a6a6ae",
     text_on_accent="#ffffff",
     accent="#2563eb",
@@ -136,6 +140,7 @@ LIGHT_TOKENS = ThemeTokens(
     danger="#dc2626",
     scrollbar_idle="rgba(24, 24, 27, 0.14)",
     scrollbar_hover="rgba(24, 24, 27, 0.30)",
+    progress_track="rgba(24, 24, 27, 0.16)",
 )
 
 
@@ -218,16 +223,20 @@ QFrame#SidebarDivider, QFrame#SectionDivider {{
 
 QFrame[navRow="true"] {{
     background-color: transparent;
-    border: none;
+    border: 1px solid transparent;
     border-radius: {RADIUS_CONTROL}px;
 }}
 
-QFrame[navRow="true"]:hover {{
+QFrame[navRow="true"]:hover, QFrame[navRow="true"][hovered="true"] {{
     background-color: {t.bg_hover};
 }}
 
 QFrame[navRow="true"][active="true"] {{
     background-color: {t.accent_tint};
+}}
+
+QFrame[navRow="true"]:focus, QFrame[navRow="true"][focused="true"] {{
+    border: 1px solid {t.accent};
 }}
 
 QPushButton[role="navBtn"] {{
@@ -256,11 +265,11 @@ QPushButton[role="navBtn"]:focus {{
 /* ==== Interactive borderless items (People strip) ==== */
 QFrame[interactive="subtle"] {{
     background-color: transparent;
-    border: none;
+    border: 1px solid transparent;
     border-radius: {RADIUS_SURFACE}px;
 }}
 
-QFrame[interactive="subtle"]:hover {{
+QFrame[interactive="subtle"]:hover, QFrame[interactive="subtle"][hovered="true"] {{
     background-color: {t.bg_hover};
 }}
 
@@ -286,7 +295,7 @@ QPushButton, QToolButton {{
     font-weight: 500;
 }}
 
-QPushButton:hover, QToolButton:hover {{
+QPushButton:hover, QToolButton:hover, QPushButton[hovered="true"] {{
     background-color: {t.bg_hover};
 }}
 
@@ -318,7 +327,7 @@ QPushButton[variant="primary"] {{
     padding: 6px 16px;
 }}
 
-QPushButton[variant="primary"]:hover {{
+QPushButton[variant="primary"]:hover, QPushButton[variant="primary"][hovered="true"] {{
     background-color: {t.accent_hover};
     border-color: {t.accent_hover};
 }}
@@ -340,14 +349,15 @@ QPushButton[variant="primary"]:disabled {{
 
 QPushButton[variant="link"] {{
     background-color: transparent;
-    border: none;
+    border: 1px solid transparent;
     border-radius: {RADIUS_CONTROL}px;
-    padding: 4px 8px;
+    padding: 3px 6px;
+    font-size: {FONT_SIZE_CAPTION}px;
     color: {t.text_secondary};
     font-weight: 500;
 }}
 
-QPushButton[variant="link"]:hover {{
+QPushButton[variant="link"]:hover, QPushButton[variant="link"][hovered="true"] {{
     background-color: {t.bg_hover};
     color: {t.text_primary};
 }}
@@ -358,6 +368,12 @@ QPushButton[variant="link"]:pressed {{
 
 QPushButton[variant="link"]:focus {{
     border: 1px solid {t.accent};
+}}
+
+QPushButton[variant="link"]:disabled {{
+    color: {t.text_disabled};
+    background-color: transparent;
+    border-color: transparent;
 }}
 
 QPushButton[variant="icon"] {{
@@ -428,7 +444,7 @@ QComboBox QAbstractItemView {{
 
 /* ==== Progress Bar (thin) ==== */
 QProgressBar {{
-    background-color: {t.bg_hover};
+    background-color: {t.progress_track};
     border: none;
     border-radius: 2px;
     min-height: 4px;

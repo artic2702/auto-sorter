@@ -71,7 +71,8 @@ def test_photo_folder_switch_updates_data_folder_and_labels(tmp_path):
 
     assert window._photo_folder == folder_a
     assert window._data_folder == folder_a / ".autosorter"
-    assert home._folder_label.fullText() == str(folder_a)
+    assert home._folder_label.fullText() == folder_a.name
+    assert home._folder_label.toolTip() == str(folder_a)
     assert home._primary_btn.text() == "Scan"
 
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_b)):
@@ -79,7 +80,8 @@ def test_photo_folder_switch_updates_data_folder_and_labels(tmp_path):
 
     assert window._photo_folder == folder_b
     assert window._data_folder == folder_b / ".autosorter"
-    assert home._folder_label.fullText() == str(folder_b)
+    assert home._folder_label.fullText() == folder_b.name
+    assert home._folder_label.toolTip() == str(folder_b)
     window.close()
     app.processEvents()
 

@@ -132,7 +132,7 @@ def test_shell_lazy_pages_and_dashboard_states(tmp_path):
     assert win._sidebar.width() == SIDEBAR_EXPANDED_WIDTH
     assert win._collapse_btn.isVisible() is False
 
-    # Populate library
+    # Populate library with 30 photos (Recent strip should cap at 24) and 1 pending (Paused)
     photos = tmp_path / "pics"
     data_dir = photos / ".autosorter"
     thumbs = data_dir / "thumbs"
@@ -141,12 +141,15 @@ def test_shell_lazy_pages_and_dashboard_states(tmp_path):
     Image.new("RGB", (120, 90), (80, 120, 200)).save(t_path)
 
     with Database(data_dir / "library.db") as db:
-        img_id = db.upsert_image(
-            str(photos / "p0.jpg"), 100, 1.0, sha256="s0", thumb_path=str(t_path), status="processed"
-        )
-        fid = db.insert_face(img_id, 10, 10, 40, 40, 0.95, landmarks="[]", quality=0.9, thumb_path=str(t_path))
-        pid = db.insert_person("Alice", b"\x00" * 512, face_count=1, cover_face_id=fid)
-        db.assign_face_to_person(fid, pid)
+        for i in range(30):
+            img_id = db.upsert_image(
+                str(photos / f"p{i}.jpg"), 100, 1.0, sha256=f"s{i}", thumb_path=str(t_path), status="processed"
+            )
+            if i == 0:
+                fid = db.insert_face(img_id, 10, 10, 40, 40, 0.95, landmarks="[]", quality=0.9, thumb_path=str(t_path))
+                pid = db.insert_person("Alice", b"\x00" * 512, face_count=1, cover_face_id=fid)
+                db.assign_face_to_person(fid, pid)
+        db.upsert_image(str(photos / "pending.jpg"), 100, 1.0, sha256="sp", status="pending")
 
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos)):
         win._pick_photo_folder()
@@ -154,17 +157,28 @@ def test_shell_lazy_pages_and_dashboard_states(tmp_path):
 
     assert home._first_run_empty.isVisible() is False
     assert home._scroll.isVisible() is True
-    assert "1 photo" in home._summary_label.text()
+    assert home._folder_label.fullText() == "pics"
+    assert home._folder_label.toolTip() == str(photos)
+    assert home._summary_label.text() == "Paused - 30 of 31 photos processed"
+    assert home._primary_btn.text() == "Resume"
     assert len(home._person_chips) == 1
-    assert home._recent_grid.model().rowCount() == 1
+    assert home._recent_grid.model().rowCount() == 24
+    # Sidebar shows counts for all 4 items including 0 for Albums and Favorites
+    assert win._nav_rows["photos"]._count_lbl.text() == "31"
+    assert win._nav_rows["people"]._count_lbl.text() == "1"
+    assert win._nav_rows["albums"]._count_lbl.text() == "0"
+    assert win._nav_rows["favorites"]._count_lbl.text() == "0"
 
-    # Simulate active scan progress state
+    # Simulate active scan progress state (divider hidden, summary stays visible)
     home.set_scanning_state(True)
     home.update_scan_progress(2, "Detecting faces", 5, 10, "about 5 s left")
     assert home._scan_area.isVisible() is True
+    assert home._status_divider.isVisible() is False
+    assert home._summary_label.isVisible() is True
     assert "Detecting faces" in home._scan_detail_label.fullText()
     home.set_scanning_state(False)
     assert home._scan_area.isVisible() is False
+    assert home._status_divider.isVisible() is True
 
     win.close()
     app.processEvents()

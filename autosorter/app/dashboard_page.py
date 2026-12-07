@@ -2,14 +2,15 @@
 Home Dashboard page for Auto-Sorter.
 
 Calm, content-first layout inside a single scroll area (zero nested scrollbars):
-1. First run (no folder): single centered empty state with "Choose photo folder".
-2. Slim status row (no card boxes): elided path + Change link + primary Scan/Resume/Re-scan
-   button, and one muted summary line ("24 photos · 21 faces · 8 people").
-   While scanning, expands inline into plain stage text, thin progress bar, count + ETA,
-   and a text-style Cancel button.
-3. People section: title + "View all" link + borderless horizontal row of circular avatars.
-4. Recently added: title + "View all" link + virtualized photo grid (4 px gaps, 8 px radius)
-   filling the rest of the page and scrolling together with the sections above.
+1. First run (no folder): centered empty state ("Choose a folder to organize your photos locally.").
+2. Slim status row (no card boxes): folder name (full path in tooltip) + Change link +
+   single primary Scan/Resume/Re-scan button, with summary/paused line directly underneath.
+   While scanning, expands inline into plain stage names, thin progress bar, count + ETA,
+   and a text-style Cancel link while keeping summary counts live.
+3. People section: title + "View all" link + borderless horizontal row of circular avatars
+   aligned with the section title.
+4. Recently added: title + "View all" link + virtualized photo grid capped at 24 photos
+   (4 px gaps, 8 px radius) scrolling together with the sections above.
 """
 
 from __future__ import annotations
@@ -25,7 +26,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QListView,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -50,6 +50,7 @@ log = logging.getLogger(__name__)
 _HOME_GRID_THUMB = 156
 _HOME_GRID_GAP = 4
 _HOME_GRID_RADIUS = 8
+_RECENT_CAP = 24
 _STAGE_NAMES = ("Scanning", "Detecting", "Recognizing", "Grouping")
 
 
@@ -75,8 +76,13 @@ class _RoundedThumbDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        half = self._gap // 2
-        rect = option.rect.adjusted(half, half, -half, -half)
+        # Flush left/top inside cell; right/bottom inset by exact gap
+        rect = QRect(
+            option.rect.x(),
+            option.rect.y(),
+            max(1, option.rect.width() - self._gap),
+            max(1, option.rect.height() - self._gap),
+        )
 
         row = index.data(Qt.ItemDataRole.UserRole)
         thumb_path = row["thumb_path"] if row is not None else None
@@ -92,7 +98,6 @@ class _RoundedThumbDelegate(QStyledItemDelegate):
         else:
             painter.fillRect(rect, QColor(t.bg_hover))
 
-        # Subtle hover or focus ring without heavy boxes
         if option.state & QStyle.StateFlag.State_MouseOver:
             painter.fillRect(rect, QColor(255, 255, 255, 22 if t.is_dark else 30))
 
@@ -131,6 +136,9 @@ class _EmbeddedPhotoGrid(PhotoGridView):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent, thumb_size=_HOME_GRID_THUMB)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setViewportMargins(0, 0, 0, 0)
         self.setStyleSheet("QListView { background: transparent; border: none; outline: none; }")
         self.setSpacing(0)
         self.setGridSize(QSize(_HOME_GRID_THUMB + _HOME_GRID_GAP, _HOME_GRID_THUMB + _HOME_GRID_GAP))
@@ -143,8 +151,12 @@ class _EmbeddedPhotoGrid(PhotoGridView):
         self.setFixedHeight(0)
 
     def wheelEvent(self, event) -> None:
-        # Let the outer Home QScrollArea handle all wheel scrolling
         event.ignore()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.model() is not None:
+            self.sync_height(self.width())
 
     def sync_height(self, available_width: int) -> None:
         model = self.model()
@@ -152,19 +164,20 @@ class _EmbeddedPhotoGrid(PhotoGridView):
         if count <= 0 or available_width <= 0:
             self.setFixedHeight(0)
             return
+        # Reserve 8 px for overlay scrollbar + strict QListView < viewport width check
         usable_w = max(160, available_width - 8)
         cols = max(2, usable_w // (_HOME_GRID_THUMB + _HOME_GRID_GAP))
-        cell_size = max(110, usable_w // cols)
-        thumb_size = cell_size - _HOME_GRID_GAP
-        self._delegate.set_thumb_size(thumb_size)
-        self.setIconSize(QSize(thumb_size, thumb_size))
-        self.setGridSize(QSize(cell_size, cell_size))
+        cell_w = max(110, usable_w // cols)
+        thumb_w = cell_w - _HOME_GRID_GAP
+        self._delegate.set_thumb_size(thumb_w)
+        self.setIconSize(QSize(thumb_w, thumb_w))
+        self.setGridSize(QSize(cell_w, cell_w))
         rows = math.ceil(count / cols)
-        self.setFixedHeight(rows * cell_size + 4)
+        self.setFixedHeight(rows * cell_w)
 
 
 class _PersonItem(QFrame):
-    """Borderless circular avatar + name + count; subtle background on hover only."""
+    """Borderless circular avatar + name + count; first avatar aligns flush left with title."""
 
     clicked = Signal(int)
 
@@ -182,32 +195,32 @@ class _PersonItem(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setMinimumWidth(88)
-        self.setMaximumWidth(104)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setContentsMargins(0, 4, 8, 6)
         layout.setSpacing(4)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
 
         avatar = AvatarLabel(64)
         avatar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         avatar.set_person(thumb_path, name)
-        layout.addWidget(avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(avatar, alignment=Qt.AlignmentFlag.AlignLeft)
 
         name_lbl = ElidedLabel(name, Qt.TextElideMode.ElideRight)
+        name_lbl.setFixedWidth(64)
         name_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         name_lbl.setStyleSheet("font-size: 13px; font-weight: 500;")
         name_lbl.setToolTip(name)
         name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout.addWidget(name_lbl)
+        layout.addWidget(name_lbl, alignment=Qt.AlignmentFlag.AlignLeft)
 
         count_lbl = QLabel(f"{count} photo{'s' if count != 1 else ''}")
+        count_lbl.setFixedWidth(64)
         count_lbl.setProperty("role", "caption")
         count_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         count_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout.addWidget(count_lbl)
+        layout.addWidget(count_lbl, alignment=Qt.AlignmentFlag.AlignLeft)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
@@ -250,15 +263,15 @@ class DashboardPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # First-run empty state (shown when no folder is selected)
+        # First-run empty state (short copy, max width, no orphan words)
         self._first_run_empty = EmptyStateWidget(
-            "Choose a photo folder to organize your photos and people on this computer.",
+            "Choose a folder to organize your photos locally.",
             "Choose photo folder",
         )
         self._first_run_empty.action_triggered.connect(self.select_folder_requested.emit)
         root.addWidget(self._first_run_empty, stretch=1)
 
-        # Single outer scroll area for the entire Home page when a folder is selected
+        # Single outer scroll area for Home when a folder is selected
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -273,17 +286,17 @@ class DashboardPage(QWidget):
         # 1. Slim Status Section (no card wrapper)
         self._build_status_section()
 
-        divider = QFrame()
-        divider.setObjectName("SectionDivider")
-        divider.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        divider.setFrameShape(QFrame.Shape.NoFrame)
-        divider.setFixedHeight(1)
-        self._body_layout.addWidget(divider)
+        self._status_divider = QFrame()
+        self._status_divider.setObjectName("SectionDivider")
+        self._status_divider.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._status_divider.setFrameShape(QFrame.Shape.NoFrame)
+        self._status_divider.setFixedHeight(1)
+        self._body_layout.addWidget(self._status_divider)
 
         # 2. People Section (borderless circular avatars)
         self._build_people_section()
 
-        # 3. Recently Added Section (real virtualized photo grid)
+        # 3. Recently Added Section (real virtualized photo grid capped at 24)
         self._build_recent_section()
 
         self._body_layout.addStretch(1)
@@ -292,15 +305,15 @@ class DashboardPage(QWidget):
         status_wrap = QWidget()
         s_layout = QVBoxLayout(status_wrap)
         s_layout.setContentsMargins(0, 0, 0, 0)
-        s_layout.setSpacing(6)
+        s_layout.setSpacing(2)
 
-        # Top line: folder path ... Change + primary action
+        # Top line: folder name ... Change + primary action
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
         top_row.setSpacing(8)
 
-        self._folder_label = ElidedLabel("", Qt.TextElideMode.ElideMiddle)
-        self._folder_label.setProperty("role", "caption")
+        self._folder_label = ElidedLabel("", Qt.TextElideMode.ElideRight)
+        self._folder_label.setProperty("role", "sectionTitle")
         top_row.addWidget(self._folder_label, stretch=1)
 
         self._change_btn = QPushButton("Change")
@@ -316,7 +329,7 @@ class DashboardPage(QWidget):
 
         s_layout.addLayout(top_row)
 
-        # Idle summary line (muted secondary text)
+        # Summary / paused line (always secondary text color; stays live during scan)
         self._summary_label = QLabel("")
         self._summary_label.setProperty("role", "caption")
         self._summary_label.setWordWrap(True)
@@ -325,10 +338,9 @@ class DashboardPage(QWidget):
         # Scanning expansion (visible ONLY while scanning)
         self._scan_area = QWidget()
         scan_layout = QVBoxLayout(self._scan_area)
-        scan_layout.setContentsMargins(0, 4, 0, 0)
+        scan_layout.setContentsMargins(0, 8, 0, 0)
         scan_layout.setSpacing(6)
 
-        # Plain-text stage names + status text + text-style Cancel
         scan_top = QHBoxLayout()
         scan_top.setContentsMargins(0, 0, 0, 0)
         scan_top.setSpacing(10)
@@ -379,7 +391,7 @@ class DashboardPage(QWidget):
         self._people_row_widget = QWidget()
         self._people_row = QHBoxLayout(self._people_row_widget)
         self._people_row.setContentsMargins(0, 0, 0, 0)
-        self._people_row.setSpacing(6)
+        self._people_row.setSpacing(10)
         self._people_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
         p_layout.addWidget(self._people_row_widget)
 
@@ -435,9 +447,14 @@ class DashboardPage(QWidget):
     def set_scanning_state(self, scanning: bool) -> None:
         self._is_scanning = scanning
         self._scan_area.setVisible(scanning)
-        self._summary_label.setVisible(not scanning)
+        self._status_divider.setVisible(not scanning)
         self._primary_btn.setVisible(not scanning)
-        self._change_btn.setEnabled(not scanning)
+        self._change_btn.setVisible(not scanning)
+        self._update_status_row()
+
+    def update_live_summary(self) -> None:
+        """Refresh the summary count line without rebuilding the full grid."""
+        self._update_status_row()
 
     def update_scan_progress(
         self, stage_num: int, stage_title: str, done: int, total: int, eta_text: str
@@ -469,7 +486,6 @@ class DashboardPage(QWidget):
         self.refresh()
 
     def on_hide(self) -> None:
-        """Release grid model when navigating away from Home to save RAM."""
         self._recent_grid.setModel(None)
         self._recent_rows = []
         self._recent_grid.sync_height(0)
@@ -489,34 +505,47 @@ class DashboardPage(QWidget):
 
     def _update_status_row(self) -> None:
         photo_folder = self._mw.photo_folder
+        if photo_folder is None:
+            return
         state = self._mw.library_state
 
-        self._folder_label.setText(str(photo_folder))
+        folder_name = photo_folder.name or str(photo_folder)
+        self._folder_label.setText(folder_name)
         self._folder_label.setToolTip(str(photo_folder))
 
         total = state.get("total", 0)
+        processed = state.get("processed", 0)
         faces = state.get("faces", 0)
         persons = state.get("persons", 0)
-
-        if total > 0:
-            self._summary_label.setText(
-                f"{total:,} photo{'s' if total != 1 else ''} · "
-                f"{faces:,} face{'s' if faces != 1 else ''} · "
-                f"{persons:,} {'person' if persons == 1 else 'people'}"
-            )
-        else:
-            self._summary_label.setText("Folder not scanned yet")
 
         has_work = (
             state.get("pending", 0) > 0
             or state.get("needs_detection", 0) > 0
             or state.get("unassigned", 0) > 0
         )
+
+        if self._is_scanning:
+            self._summary_label.setText(
+                f"{total:,} photo{'s' if total != 1 else ''} · "
+                f"{faces:,} face{'s' if faces != 1 else ''} · "
+                f"{persons:,} {'person' if persons == 1 else 'people'}"
+            )
+            return
+
         if total == 0:
+            self._summary_label.setText("Folder not scanned yet")
             self._primary_btn.setText("Scan")
         elif has_work:
+            self._summary_label.setText(
+                f"Paused - {processed:,} of {total:,} photos processed"
+            )
             self._primary_btn.setText("Resume")
         else:
+            self._summary_label.setText(
+                f"{total:,} photo{'s' if total != 1 else ''} · "
+                f"{faces:,} face{'s' if faces != 1 else ''} · "
+                f"{persons:,} {'person' if persons == 1 else 'people'}"
+            )
             self._primary_btn.setText("Re-scan")
 
     def _load_people_and_recent(self) -> None:
@@ -559,8 +588,8 @@ class DashboardPage(QWidget):
             self._people_empty_lbl.setVisible(not has_people)
             self._people_view_all.setVisible(has_people)
 
-            # Newest photos first in virtualized grid
-            self._recent_rows = list(reversed(all_images))
+            # Cap Recently added at ~24 newest photos
+            self._recent_rows = list(reversed(all_images[-_RECENT_CAP:]))
             has_photos = len(self._recent_rows) > 0
             self._recent_grid.setVisible(has_photos)
             self._recent_empty_lbl.setVisible(not has_photos)
@@ -584,10 +613,9 @@ class DashboardPage(QWidget):
 
     def _relayout_responsive(self) -> None:
         avail_w = max(240, self._scroll.viewport().width() - 48)
-        # Fit whole people items cleanly without half-clipping or horizontal scrollbar
         if self._person_chips:
-            item_slot = 98
-            max_visible = max(1, (avail_w + 6) // item_slot)
+            item_slot = 82  # 64 avatar + 8 right margin + 10 spacing
+            max_visible = max(1, (avail_w + 10) // item_slot)
             for idx, chip in enumerate(self._person_chips):
                 chip.setVisible(idx < max_visible)
 

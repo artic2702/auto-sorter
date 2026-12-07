@@ -123,6 +123,7 @@ class _NavRow(QFrame):
         self._btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn.clicked.connect(self.clicked.emit)
+        self._btn.installEventFilter(self)
         row.addWidget(self._btn, stretch=1)
 
         self._count_lbl: Optional[QLabel] = None
@@ -150,10 +151,24 @@ class _NavRow(QFrame):
             has_val = bool(self._count_lbl.text())
             self._count_lbl.setVisible((not collapsed) and has_val)
 
+    def eventFilter(self, obj, event) -> bool:
+        from PySide6.QtCore import QEvent
+
+        if obj is self._btn:
+            if event.type() == QEvent.Type.FocusIn:
+                self.setProperty("focused", True)
+                self.style().unpolish(self)
+                self.style().polish(self)
+            elif event.type() == QEvent.Type.FocusOut:
+                self.setProperty("focused", False)
+                self.style().unpolish(self)
+                self.style().polish(self)
+        return super().eventFilter(obj, event)
+
     def set_count(self, count: Optional[int]) -> None:
         if self._count_lbl is None:
             return
-        if count is None or count <= 0:
+        if count is None:
             self._count_lbl.setText("")
             self._count_lbl.setVisible(False)
         else:
@@ -214,6 +229,7 @@ class MainWindow(QMainWindow):
         self._pipeline_running: bool = False
         self._current_stage_num: int = 0
         self._stage_start_time: float = 0.0
+        self._last_live_refresh: float = 0.0
         self._library_state: Dict[str, int] = {}
         self._viewers: list = []
 
@@ -750,6 +766,7 @@ class MainWindow(QMainWindow):
         self._pipeline_running = True
         self._current_stage_num = 1
         self._stage_start_time = time.monotonic()
+        self._last_live_refresh = 0.0
 
         self._sidebar_scan_box.setVisible(not self._sidebar_collapsed)
         self._sidebar_scan_bar.setRange(0, 0)
@@ -778,6 +795,7 @@ class MainWindow(QMainWindow):
         self._sidebar_scan_bar.setRange(0, 0)
         self._sidebar_scan_label.setText(f"{short}...")
 
+        self._refresh_live_counts(force=True)
         home = self._pages.get("home")
         if home is not None and hasattr(home, "update_scan_progress"):
             home.update_scan_progress(stage_num, title, 0, 0, "")
@@ -796,11 +814,52 @@ class MainWindow(QMainWindow):
             self._sidebar_scan_bar.setRange(0, 0)
             self._sidebar_scan_label.setText(f"{short}...")
 
+        self._refresh_live_counts(force=False)
         home = self._pages.get("home")
         if home is not None and hasattr(home, "update_scan_progress"):
             home.update_scan_progress(
                 self._current_stage_num, title, done, total, eta_text
             )
+
+    def _refresh_live_counts(self, force: bool = False) -> None:
+        """Update sidebar & Home summary counts live during a scan (throttled)."""
+        if self._data_folder is None:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_live_refresh) < 0.5:
+            return
+        db_path = self._data_folder / "library.db"
+        if not db_path.is_file():
+            return
+        self._last_live_refresh = now
+        try:
+            with Database(db_path) as db:
+                state = db.get_pipeline_state()
+                all_images = db.get_all_images_with_thumbs()
+                all_persons = db.get_all_persons()
+                visible_persons, _ = self._collections.filter_visible_persons(all_persons)
+                smart_count = (
+                    (1 if db.get_group_photos() else 0)
+                    + (1 if db.get_unknown_faces() else 0)
+                    + (1 if db.get_text_and_docs() else 0)
+                )
+                album_count = smart_count + len(self._collections.list_albums())
+                fav_count = self._collections.favorite_count(all_images)
+
+            self._library_state = state
+            self._update_sidebar_counts(
+                {
+                    "photos": state.get("total", 0),
+                    "people": len(visible_persons),
+                    "albums": album_count,
+                    "favorites": fav_count,
+                }
+            )
+            home = self._pages.get("home")
+            if home is not None and hasattr(home, "update_live_summary"):
+                home.update_live_summary()
+        except Exception:
+            pass
 
     def _format_eta(self, done: int, total: int) -> str:
         if total <= 0 or done < 3:
@@ -890,6 +949,10 @@ class MainWindow(QMainWindow):
         geom = self._settings.value("ui/geometry")
         if isinstance(geom, QByteArray) and not geom.isEmpty():
             self.restoreGeometry(geom)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        apply_windows_backdrop(self, self._theme_manager.tokens.is_dark)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

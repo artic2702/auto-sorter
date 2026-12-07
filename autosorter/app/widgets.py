@@ -179,7 +179,7 @@ class EmptyStateWidget(QWidget):
         self._msg_lbl.setProperty("role", "secondary")
         self._msg_lbl.setWordWrap(True)
         self._msg_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._msg_lbl.setMaximumWidth(420)
+        self._msg_lbl.setMaximumWidth(320)
         outer.addWidget(self._msg_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self._action_btn = QPushButton(action_text or "")
