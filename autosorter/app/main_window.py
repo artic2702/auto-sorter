@@ -134,6 +134,14 @@ class _NavRow(QFrame):
             self._count_lbl.setVisible(False)
             row.addWidget(self._count_lbl)
 
+    def set_row_enabled(self, enabled: bool, tokens: ThemeTokens) -> None:
+        self.setEnabled(enabled)
+        self._btn.setEnabled(enabled)
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor
+        )
+        self.apply_theme(tokens)
+
     def set_active(self, active: bool, tokens: ThemeTokens) -> None:
         self._active = active
         self.setProperty("active", active)
@@ -176,14 +184,21 @@ class _NavRow(QFrame):
             self._count_lbl.setVisible(not self._collapsed)
 
     def apply_theme(self, tokens: ThemeTokens) -> None:
-        bar_color = tokens.accent if self._active else "transparent"
+        bar_color = tokens.accent if (self._active and self.isEnabled()) else "transparent"
         self._accent_bar.setStyleSheet(
             f"background-color: {bar_color}; border-radius: 1px; border: none;"
         )
-        icon_color = tokens.text_primary if self._active else tokens.text_secondary
+        if not self.isEnabled():
+            icon_color = tokens.text_disabled
+        elif self._active:
+            icon_color = tokens.text_primary
+        else:
+            icon_color = tokens.text_secondary
         self._btn.setIcon(get_icon(self.icon_name, 16, icon_color))
 
     def mouseReleaseEvent(self, event) -> None:
+        if not self.isEnabled():
+            return
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
             self.clicked.emit()
         super().mouseReleaseEvent(event)
@@ -254,6 +269,7 @@ class MainWindow(QMainWindow):
         self._register_page_builders()
         self._restore_geometry()
         self._update_responsive_sidebar()
+        self._update_nav_enabled()
         self._theme_manager.theme_changed.connect(self._on_theme_changed)
         self._on_theme_changed(self._theme_manager.tokens)
 
@@ -512,6 +528,13 @@ class MainWindow(QMainWindow):
         for row in self._nav_rows.values():
             row.set_collapsed(collapsed)
 
+    def _update_nav_enabled(self) -> None:
+        has_folder = self._photo_folder is not None
+        tokens = self._theme_manager.tokens
+        for key, row in self._nav_rows.items():
+            enabled = True if key in ("home", "settings") else has_folder
+            row.set_row_enabled(enabled, tokens)
+
     def _on_theme_changed(self, tokens: ThemeTokens) -> None:
         apply_windows_backdrop(self, tokens.is_dark)
         self._collapse_btn.setIcon(get_icon("sidebar", 16, tokens.text_secondary))
@@ -645,6 +668,7 @@ class MainWindow(QMainWindow):
             setup_logging(self._data_folder)
             self._collections.set_data_folder(self._data_folder)
 
+        self._update_nav_enabled()
         self._reset_views()
         self._update_library_summary()
 

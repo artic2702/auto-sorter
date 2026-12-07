@@ -119,6 +119,11 @@ def test_shell_lazy_pages_and_dashboard_states(tmp_path):
     assert home._scroll.isVisible() is False
     assert win._sidebar.width() == SIDEBAR_EXPANDED_WIDTH
     assert win._collapse_btn.isVisible() is False
+    # On first run (no folder), only home & settings are enabled in sidebar
+    for k in ("photos", "people", "albums", "similar", "favorites", "export"):
+        assert win._nav_rows[k].isEnabled() is False
+    assert win._nav_rows["home"].isEnabled() is True
+    assert win._nav_rows["settings"].isEnabled() is True
 
     # Narrow < 900 px auto-collapses sidebar and exposes toggle
     win.resize(840, 600)
@@ -154,6 +159,9 @@ def test_shell_lazy_pages_and_dashboard_states(tmp_path):
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos)):
         win._pick_photo_folder()
     app.processEvents()
+
+    for k in ("photos", "people", "albums", "similar", "favorites", "export", "home", "settings"):
+        assert win._nav_rows[k].isEnabled() is True
 
     assert home._first_run_empty.isVisible() is False
     assert home._scroll.isVisible() is True

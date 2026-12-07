@@ -258,6 +258,16 @@ QPushButton[role="navBtn"][active="true"] {{
     font-weight: 600;
 }}
 
+QPushButton[role="navBtn"]:disabled {{
+    color: {t.text_disabled};
+    background-color: transparent;
+    border: none;
+}}
+
+QFrame[navRow="true"]:disabled {{
+    background-color: transparent;
+}}
+
 QPushButton[role="navBtn"]:focus {{
     outline: none;
 }}
@@ -374,6 +384,10 @@ QPushButton[variant="link"]:disabled {{
     color: {t.text_disabled};
     background-color: transparent;
     border-color: transparent;
+}}
+
+QPushButton[variant="link"][edge="right"] {{
+    padding: 3px 0px 3px 6px;
 }}
 
 QPushButton[variant="icon"] {{

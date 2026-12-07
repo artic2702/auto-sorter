@@ -62,9 +62,13 @@ class _RoundedThumbDelegate(QStyledItemDelegate):
         self._ts = thumb_size
         self._gap = _HOME_GRID_GAP
         self._radius = _HOME_GRID_RADIUS
+        self._cols = 6
+        self._content_width = 0
 
-    def set_thumb_size(self, thumb_size: int) -> None:
+    def set_grid_metrics(self, thumb_size: int, cols: int, content_width: int) -> None:
         self._ts = thumb_size
+        self._cols = max(1, cols)
+        self._content_width = content_width
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         return QSize(self._ts + self._gap, self._ts + self._gap)
@@ -76,13 +80,14 @@ class _RoundedThumbDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        # Flush left/top inside cell; right/bottom inset by exact gap
-        rect = QRect(
-            option.rect.x(),
-            option.rect.y(),
-            max(1, option.rect.width() - self._gap),
-            max(1, option.rect.height() - self._gap),
-        )
+        col = index.row() % self._cols
+        x = option.rect.x()
+        y = option.rect.y()
+        w = max(1, option.rect.width() - self._gap)
+        h = max(1, option.rect.height() - self._gap)
+        if col == self._cols - 1 and self._content_width > x:
+            w = max(1, self._content_width - x)
+        rect = QRect(x, y, w, h)
 
         row = index.data(Qt.ItemDataRole.UserRole)
         thumb_path = row["thumb_path"] if row is not None else None
@@ -164,12 +169,12 @@ class _EmbeddedPhotoGrid(PhotoGridView):
         if count <= 0 or available_width <= 0:
             self.setFixedHeight(0)
             return
-        # Reserve 8 px for overlay scrollbar + strict QListView < viewport width check
-        usable_w = max(160, available_width - 8)
-        cols = max(2, usable_w // (_HOME_GRID_THUMB + _HOME_GRID_GAP))
-        cell_w = max(110, usable_w // cols)
+        # Allow viewport slightly past right edge so QListView never wraps the last col
+        self.setViewportMargins(0, 0, -(_HOME_GRID_GAP + 8), 0)
+        cols = max(2, (available_width + _HOME_GRID_GAP) // (_HOME_GRID_THUMB + _HOME_GRID_GAP))
+        cell_w = max(110, (available_width + _HOME_GRID_GAP) // cols)
         thumb_w = cell_w - _HOME_GRID_GAP
-        self._delegate.set_thumb_size(thumb_w)
+        self._delegate.set_grid_metrics(thumb_w, cols, available_width)
         self.setIconSize(QSize(thumb_w, thumb_w))
         self.setGridSize(QSize(cell_w, cell_w))
         rows = math.ceil(count / cols)
@@ -187,6 +192,7 @@ class _PersonItem(QFrame):
         name: str,
         count: int,
         thumb_path: Optional[str],
+        is_named: bool = True,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -198,7 +204,7 @@ class _PersonItem(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 4, 8, 6)
+        layout.setContentsMargins(0, 4, 12, 6)
         layout.setSpacing(4)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
 
@@ -207,18 +213,26 @@ class _PersonItem(QFrame):
         avatar.set_person(thumb_path, name)
         layout.addWidget(avatar, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        name_lbl = ElidedLabel(name, Qt.TextElideMode.ElideRight)
-        name_lbl.setFixedWidth(64)
-        name_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        name_lbl.setStyleSheet("font-size: 13px; font-weight: 500;")
-        name_lbl.setToolTip(name)
+        display_title = name if is_named else "Name this person"
+        name_lbl = ElidedLabel(display_title, Qt.TextElideMode.ElideRight)
+        if is_named:
+            name_lbl.setFixedWidth(64)
+            name_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            name_lbl.setStyleSheet("font-size: 13px; font-weight: 500;")
+        else:
+            name_lbl.setFixedWidth(92)
+            name_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
+            name_lbl.setProperty("role", "caption")
+        name_lbl.setToolTip(name if is_named else f"{name} — click to name this person")
         name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(name_lbl, alignment=Qt.AlignmentFlag.AlignLeft)
 
         count_lbl = QLabel(f"{count} photo{'s' if count != 1 else ''}")
-        count_lbl.setFixedWidth(64)
+        count_lbl.setFixedWidth(64 if is_named else 92)
         count_lbl.setProperty("role", "caption")
-        count_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        count_lbl.setAlignment(
+            Qt.AlignmentFlag.AlignHCenter if is_named else Qt.AlignmentFlag.AlignLeft
+        )
         count_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(count_lbl, alignment=Qt.AlignmentFlag.AlignLeft)
 
@@ -355,6 +369,7 @@ class DashboardPage(QWidget):
 
         self._cancel_btn = QPushButton("Cancel")
         self._cancel_btn.setProperty("variant", "link")
+        self._cancel_btn.setProperty("edge", "right")
         self._cancel_btn.clicked.connect(self.cancel_requested.emit)
         scan_top.addWidget(self._cancel_btn)
 
@@ -384,6 +399,7 @@ class DashboardPage(QWidget):
 
         self._people_view_all = QPushButton("View all")
         self._people_view_all.setProperty("variant", "link")
+        self._people_view_all.setProperty("edge", "right")
         self._people_view_all.clicked.connect(lambda: self.navigate_requested.emit("people"))
         hdr.addWidget(self._people_view_all)
         p_layout.addLayout(hdr)
@@ -417,6 +433,7 @@ class DashboardPage(QWidget):
 
         self._recent_view_all = QPushButton("View all")
         self._recent_view_all.setProperty("variant", "link")
+        self._recent_view_all.setProperty("edge", "right")
         self._recent_view_all.clicked.connect(lambda: self.navigate_requested.emit("photos"))
         hdr.addWidget(self._recent_view_all)
         r_layout.addLayout(hdr)
@@ -578,7 +595,10 @@ class DashboardPage(QWidget):
                         face = db.get_face_by_id(p["cover_face_id"])
                         if face:
                             thumb = face["thumb_path"]
-                    chip = _PersonItem(p["id"], p["display_name"], p["face_count"], thumb)
+                    is_named = bool(p["name_is_user_set"])
+                    chip = _PersonItem(
+                        p["id"], p["display_name"], p["face_count"], thumb, is_named=is_named
+                    )
                     chip.clicked.connect(lambda _pid: self.navigate_requested.emit("people"))
                     self._person_chips.append(chip)
                     self._people_row.addWidget(chip)
@@ -614,10 +634,13 @@ class DashboardPage(QWidget):
     def _relayout_responsive(self) -> None:
         avail_w = max(240, self._scroll.viewport().width() - 48)
         if self._person_chips:
-            item_slot = 82  # 64 avatar + 8 right margin + 10 spacing
-            max_visible = max(1, (avail_w + 10) // item_slot)
+            used_w = 0
             for idx, chip in enumerate(self._person_chips):
-                chip.setVisible(idx < max_visible)
+                cw = chip.sizeHint().width() + (10 if idx > 0 else 0)
+                fits = (idx == 0) or (used_w + cw <= avail_w)
+                chip.setVisible(fits)
+                if fits:
+                    used_w += cw
 
         if self._recent_grid.isVisible():
             self._recent_grid.sync_height(avail_w)
