@@ -220,15 +220,15 @@ class _PersonItem(QFrame):
             name_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
             name_lbl.setStyleSheet("font-size: 13px; font-weight: 500;")
         else:
-            name_lbl.setFixedWidth(92)
+            name_lbl.setFixedWidth(104)
             name_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
-            name_lbl.setProperty("role", "caption")
+            name_lbl.setProperty("role", "secondary")
         name_lbl.setToolTip(name if is_named else f"{name} — click to name this person")
         name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(name_lbl, alignment=Qt.AlignmentFlag.AlignLeft)
 
         count_lbl = QLabel(f"{count} photo{'s' if count != 1 else ''}")
-        count_lbl.setFixedWidth(64 if is_named else 92)
+        count_lbl.setFixedWidth(64 if is_named else 104)
         count_lbl.setProperty("role", "caption")
         count_lbl.setAlignment(
             Qt.AlignmentFlag.AlignHCenter if is_named else Qt.AlignmentFlag.AlignLeft
@@ -282,6 +282,7 @@ class DashboardPage(QWidget):
         self._first_run_empty = EmptyStateWidget(
             "Choose a folder to organize your photos locally.",
             "Choose photo folder",
+            max_text_width=320,
         )
         self._first_run_empty.action_triggered.connect(self.select_folder_requested.emit)
         root.addWidget(self._first_run_empty, stretch=1)

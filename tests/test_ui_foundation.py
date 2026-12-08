@@ -171,11 +171,11 @@ def test_shell_lazy_pages_and_dashboard_states(tmp_path):
     assert home._primary_btn.text() == "Resume"
     assert len(home._person_chips) == 1
     assert home._recent_grid.model().rowCount() == 24
-    # Sidebar shows counts for all 4 items including 0 for Albums and Favorites
+    # Sidebar shows non-zero counts and hides 0 counts
     assert win._nav_rows["photos"]._count_lbl.text() == "31"
     assert win._nav_rows["people"]._count_lbl.text() == "1"
-    assert win._nav_rows["albums"]._count_lbl.text() == "0"
-    assert win._nav_rows["favorites"]._count_lbl.text() == "0"
+    assert win._nav_rows["albums"]._count_lbl.isVisible() is False
+    assert win._nav_rows["favorites"]._count_lbl.isVisible() is False
 
     # Simulate active scan progress state (divider hidden, summary stays visible)
     home.set_scanning_state(True)

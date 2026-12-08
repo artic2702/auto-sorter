@@ -164,8 +164,11 @@ class PhotoGridDelegate(QStyledItemDelegate):
                 check_pm = get_icon_pixmap("check", 13, "#ffffff")
                 painter.drawPixmap(c_rect.adjusted(4, 4, -5, -5), check_pm)
 
-        # Favorite heart overlay (on hover or when favorited)
-        if is_hovered or is_fav:
+        # Favorite heart overlay:
+        # - On Favorites page: shown on hover only ("remove from favorites")
+        # - On Photos/other pages: shown on hover or when favorited
+        show_heart = is_hovered if self._view.favorites_page_mode else (is_hovered or is_fav)
+        if show_heart:
             h_rect = self._heart_rect(rect)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(0, 0, 0, 135 if is_hovered else 95))
@@ -211,12 +214,18 @@ class PhotoGridView(QListView):
     favorite_toggled = Signal(object)
     selection_changed = Signal(int)
 
-    def __init__(self, parent: Optional[QWidget] = None, thumb_size: int = GRID_THUMB_SIZE) -> None:
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        thumb_size: int = GRID_THUMB_SIZE,
+        favorites_page_mode: bool = False,
+    ) -> None:
         super().__init__(parent)
         self._ts = thumb_size
         self._cols = 5
         self.hovered_row: int = -1
         self.favorite_ids: Set[Any] = set()
+        self.favorites_page_mode: bool = favorites_page_mode
         self.selection_mode_active: bool = False
         self._skip_next_click_activation = False
 
@@ -281,8 +290,22 @@ class PhotoGridView(QListView):
                 self.viewport().update(self.visualRect(m.index(row)))
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        idx = self.indexAt(event.position().toPoint())
-        self.set_hovered_row(idx.row() if idx.isValid() else -1)
+        pos = event.position().toPoint()
+        idx = self.indexAt(pos)
+        row = idx.row() if idx.isValid() else -1
+        self.set_hovered_row(row)
+        if row >= 0:
+            vr = self.visualRect(idx)
+            tile_rect = self._delegate.tile_rect_for_option(vr, row)
+            if self._delegate._heart_rect(tile_rect).adjusted(-4, -4, 4, 4).contains(pos):
+                item_row = idx.data(Qt.ItemDataRole.UserRole)
+                rid = item_row["id"] if item_row is not None and "id" in item_row.keys() else None
+                is_fav = rid in self.favorite_ids if rid is not None else False
+                self.setToolTip("Remove from favorites" if is_fav else "Add to favorites")
+            else:
+                self.setToolTip("")
+        else:
+            self.setToolTip("")
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event) -> None:
@@ -336,13 +359,15 @@ class PhotoGridView(QListView):
         avail_w = self.width()
         if avail_w <= 0:
             return
-        # Reserve 8 px for overlay scrollbar + viewport margin so last col never wraps
+        # Reserve 8 px when overlay vertical scrollbar may appear, align rightmost tile to full width
+        sb_w = 8 if self.verticalScrollBar().isVisible() else 0
+        content_w = max(100, avail_w - sb_w)
         self.setViewportMargins(0, 0, -(GRID_GAP + 8), 0)
-        cols = max(2, (avail_w - 6 + GRID_GAP) // (self._ts + GRID_GAP))
-        cell_w = max(100, (avail_w - 6 + GRID_GAP) // cols)
+        cols = max(2, (content_w + GRID_GAP) // (self._ts + GRID_GAP))
+        cell_w = max(100, (content_w + GRID_GAP) // cols)
         thumb_w = cell_w - GRID_GAP
         self._cols = cols
-        self._delegate.set_grid_metrics(thumb_w, cols, max(100, avail_w - 6))
+        self._delegate.set_grid_metrics(thumb_w, cols, content_w)
         self.setIconSize(QSize(thumb_w, thumb_w))
         self.setGridSize(QSize(cell_w, cell_w))
 

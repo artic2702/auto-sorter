@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _PERSON_AVATAR_SIZE = 92
-_PERSON_TILE_MIN_W = 132
+_PERSON_CELL_W = 112
 _DETAIL_FACE_SIZE = 136
 _DETAIL_GAP = 6
 
@@ -729,8 +729,8 @@ class PersonCard(QFrame):
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
-        self.setMinimumWidth(_PERSON_TILE_MIN_W)
-        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.setFixedWidth(_PERSON_CELL_W)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
 
         self._build_ui()
         get_theme_manager().theme_changed.connect(self._on_theme_changed)
@@ -738,13 +738,13 @@ class PersonCard(QFrame):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(6)
-        layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        layout.setContentsMargins(0, 6, 8, 8)
+        layout.setSpacing(5)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
 
         # Hover action buttons row (fixed height so avatar never shifts on hover)
         actions_holder = QWidget()
-        actions_holder.setFixedHeight(24)
+        actions_holder.setFixedHeight(22)
         actions_row = QHBoxLayout(actions_holder)
         actions_row.setContentsMargins(0, 0, 0, 0)
         actions_row.setSpacing(2)
@@ -752,15 +752,15 @@ class PersonCard(QFrame):
 
         self._rename_btn = QPushButton()
         self._rename_btn.setProperty("variant", "icon")
-        self._rename_btn.setFixedSize(24, 24)
-        self._rename_btn.setToolTip("Rename person")
+        self._rename_btn.setFixedSize(22, 22)
+        self._rename_btn.setToolTip("Rename")
         self._rename_btn.clicked.connect(self._start_rename)
         actions_row.addWidget(self._rename_btn)
 
         self._merge_btn = QPushButton()
         self._merge_btn.setProperty("variant", "icon")
-        self._merge_btn.setFixedSize(24, 24)
-        self._merge_btn.setToolTip("Merge with another person")
+        self._merge_btn.setFixedSize(22, 22)
+        self._merge_btn.setToolTip("Merge")
         self._merge_btn.clicked.connect(
             lambda: self.merge_requested.emit(self._person_id, self._display_name)
         )
@@ -768,8 +768,8 @@ class PersonCard(QFrame):
 
         self._hide_btn = QPushButton()
         self._hide_btn.setProperty("variant", "icon")
-        self._hide_btn.setFixedSize(24, 24)
-        self._hide_btn.setToolTip("Unhide person" if self._is_hidden else "Hide person")
+        self._hide_btn.setFixedSize(22, 22)
+        self._hide_btn.setToolTip("Unhide" if self._is_hidden else "Hide")
         self._hide_btn.clicked.connect(self._on_hide_btn)
         actions_row.addWidget(self._hide_btn)
 
@@ -778,42 +778,45 @@ class PersonCard(QFrame):
             b.setVisible(False)
         layout.addWidget(actions_holder)
 
-        # Circular avatar
+        # Circular avatar flush left with People title
         self._avatar = AvatarLabel(_PERSON_AVATAR_SIZE)
         self._avatar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._avatar.set_person(self._cover_thumb_path, self._display_name)
-        layout.addWidget(self._avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self._avatar, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        # Name label or "Name this person"
+        # Name label or "Name this person" (same 13 px size & baseline, secondary color)
         shown_text = self._display_name if self._is_named else "Name this person"
         self._name_label = ElidedLabel(shown_text, Qt.TextElideMode.ElideRight)
-        self._name_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self._name_label.setFixedWidth(_PERSON_CELL_W - 8)
+        self._name_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
         if self._is_named:
             self._name_label.setStyleSheet("font-size: 13px; font-weight: 500;")
         else:
-            self._name_label.setProperty("role", "caption")
+            self._name_label.setProperty("role", "secondary")
         self._name_label.setToolTip(
             self._display_name if self._is_named else f"{self._display_name} — click rename to name"
         )
-        layout.addWidget(self._name_label)
+        layout.addWidget(self._name_label, alignment=Qt.AlignmentFlag.AlignLeft)
 
         # Inline name editor
         self._name_edit = QLineEdit(self._display_name)
-        self._name_edit.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self._name_edit.setFixedWidth(_PERSON_CELL_W - 8)
+        self._name_edit.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self._name_edit.setVisible(False)
         self._name_edit.returnPressed.connect(self._finish_rename)
         self._name_edit.installEventFilter(self)
-        layout.addWidget(self._name_edit)
+        layout.addWidget(self._name_edit, alignment=Qt.AlignmentFlag.AlignLeft)
 
         # Photo count
         count_text = f"{self._face_count} photo{'s' if self._face_count != 1 else ''}"
         if self._is_hidden:
             count_text = f"{count_text} · hidden"
         self._count_label = QLabel(count_text)
+        self._count_label.setFixedWidth(_PERSON_CELL_W - 8)
         self._count_label.setProperty("role", "caption")
-        self._count_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self._count_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self._count_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        layout.addWidget(self._count_label)
+        layout.addWidget(self._count_label, alignment=Qt.AlignmentFlag.AlignLeft)
 
     def _on_hide_btn(self) -> None:
         if self._is_hidden:
@@ -992,7 +995,8 @@ class PeoplePanel(QWidget):
         self._grid_container = QWidget()
         self._grid_layout = QGridLayout(self._grid_container)
         self._grid_layout.setContentsMargins(0, 0, 0, 0)
-        self._grid_layout.setSpacing(10)
+        self._grid_layout.setHorizontalSpacing(14)
+        self._grid_layout.setVerticalSpacing(14)
         self._grid_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._scroll.setWidget(self._grid_container)
         layout.addWidget(self._scroll, stretch=1)
@@ -1127,7 +1131,10 @@ class PeoplePanel(QWidget):
         if not self._cards:
             return
         avail = max(240, self._scroll.viewport().width())
-        cols = max(2, (avail + 10) // (_PERSON_TILE_MIN_W + 10))
+        cols = max(2, (avail + 14) // (_PERSON_CELL_W + 14))
+        # Avoid leaving a single orphan person alone on the last row
+        if len(self._cards) > cols and len(self._cards) % cols == 1 and cols > 2:
+            cols -= 1
         if cols == self._last_cols and not force:
             return
         self._last_cols = cols

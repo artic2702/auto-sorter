@@ -81,11 +81,8 @@ _SVG_PATHS: Dict[str, str] = {
         '<path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'
     ),
     "merge": (
-        '<circle cx="6" cy="6" r="2.5"/>'
-        '<circle cx="18" cy="6" r="2.5"/>'
-        '<circle cx="12" cy="18" r="2.5"/>'
-        '<path d="M6 8.5v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3v-2"/>'
-        '<path d="M12 13.5v2"/>'
+        '<circle cx="9" cy="12" r="5"/>'
+        '<circle cx="15" cy="12" r="5"/>'
     ),
     "eye": (
         '<path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/>'

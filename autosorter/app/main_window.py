@@ -170,7 +170,7 @@ class _NavRow(QFrame):
     def set_count(self, count: Optional[int]) -> None:
         if self._count_lbl is None:
             return
-        if count is None:
+        if count is None or count <= 0:
             self._count_lbl.setText("")
             self._count_lbl.setVisible(False)
         else:

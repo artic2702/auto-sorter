@@ -143,18 +143,23 @@ class _BaseGalleryPage(QWidget):
             self._empty = EmptyStateWidget(
                 "No favorite photos yet. Hover any photo and click the heart to save it here.",
                 "Browse Photos",
+                max_text_width=480,
             )
             self._empty.action_triggered.connect(lambda: self._mw.navigate_to("photos"))
         else:
             self._empty = EmptyStateWidget(
                 "No photos scanned yet. Scan your folder from Home to browse your library.",
                 "Go to Home",
+                max_text_width=480,
             )
             self._empty.action_triggered.connect(lambda: self._mw.navigate_to("home"))
         root.addWidget(self._empty, stretch=1)
 
         # Virtualized grid
-        self._grid = PhotoGridView(thumb_size=GRID_THUMB_SIZE)
+        self._grid = PhotoGridView(
+            thumb_size=GRID_THUMB_SIZE,
+            favorites_page_mode=self._favorites_only,
+        )
         self._grid.photo_activated.connect(self._on_photo_activated)
         self._grid.favorite_toggled.connect(self._on_favorite_toggled)
         self._grid.selection_changed.connect(self._on_selection_changed)
@@ -165,7 +170,7 @@ class _BaseGalleryPage(QWidget):
         self._action_bar.setProperty("surface", "toast")
         self._action_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         bar_layout = QHBoxLayout(self._action_bar)
-        bar_layout.setContentsMargins(14, 8, 12, 8)
+        bar_layout.setContentsMargins(14, 8, 14, 8)
         bar_layout.setSpacing(8)
 
         self._sel_count_lbl = QLabel("0 selected")
@@ -189,6 +194,8 @@ class _BaseGalleryPage(QWidget):
 
         self._bar_clear_btn = QPushButton("Clear")
         self._bar_clear_btn.setProperty("variant", "link")
+        self._bar_clear_btn.setProperty("edge", "right")
+        self._bar_clear_btn.setToolTip("Clear selection")
         self._bar_clear_btn.clicked.connect(self._clear_selection)
         bar_layout.addWidget(self._bar_clear_btn)
 
