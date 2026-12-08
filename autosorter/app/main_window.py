@@ -106,6 +106,7 @@ class _NavRow(QFrame):
         self.setProperty("active", False)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setMinimumHeight(36)
         self.setToolTip(label)
 
@@ -120,10 +121,9 @@ class _NavRow(QFrame):
         self._btn = QPushButton(label)
         self._btn.setProperty("role", "navBtn")
         self._btn.setProperty("active", False)
-        self._btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn.clicked.connect(self.clicked.emit)
-        self._btn.installEventFilter(self)
         row.addWidget(self._btn, stretch=1)
 
         self._count_lbl: Optional[QLabel] = None
@@ -159,19 +159,13 @@ class _NavRow(QFrame):
             has_val = bool(self._count_lbl.text())
             self._count_lbl.setVisible((not collapsed) and has_val)
 
-    def eventFilter(self, obj, event) -> bool:
-        from PySide6.QtCore import QEvent
-
-        if obj is self._btn:
-            if event.type() == QEvent.Type.FocusIn:
-                self.setProperty("focused", True)
-                self.style().unpolish(self)
-                self.style().polish(self)
-            elif event.type() == QEvent.Type.FocusOut:
-                self.setProperty("focused", False)
-                self.style().unpolish(self)
-                self.style().polish(self)
-        return super().eventFilter(obj, event)
+    def keyPressEvent(self, event) -> None:
+        if self.isEnabled() and event.key() in (
+            Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space
+        ):
+            self.clicked.emit()
+            return
+        super().keyPressEvent(event)
 
     def set_count(self, count: Optional[int]) -> None:
         if self._count_lbl is None:
@@ -415,6 +409,7 @@ class MainWindow(QMainWindow):
         page.scan_requested.connect(self._on_primary_scan_action)
         page.cancel_requested.connect(self._cancel_pipeline)
         page.navigate_requested.connect(self.navigate_to)
+        page.person_activated.connect(self._jump_to_person)
         page.photo_activated.connect(self._open_photo_viewer)
         return page
 
@@ -424,11 +419,9 @@ class MainWindow(QMainWindow):
         return PhotosPage(self)
 
     def _build_people_page(self) -> QWidget:
-        return _LazyPlaceholderPage(
-            "People discovered in your photos will appear here.",
-            "Go to Home",
-            lambda: self.navigate_to("home"),
-        )
+        from autosorter.app.people_panel import PeoplePanel
+
+        return PeoplePanel(self._data_folder, main_window=self)
 
     def _build_albums_page(self) -> QWidget:
         return _LazyPlaceholderPage(
@@ -487,6 +480,7 @@ class MainWindow(QMainWindow):
         page = self._get_or_create_page(key)
         self._stack.setCurrentWidget(page)
         self._current_page_key = key
+        page.setFocus()
 
         tokens = self._theme_manager.tokens
         for row_key, row in self._nav_rows.items():
@@ -609,8 +603,11 @@ class MainWindow(QMainWindow):
         pos = self._search_edit.mapToGlobal(self._search_edit.rect().bottomLeft())
         menu.exec(pos)
 
-    def _jump_to_person(self, _person_id: int) -> None:
+    def _jump_to_person(self, person_id: int) -> None:
         self.navigate_to("people")
+        page = self._pages.get("people")
+        if page is not None and hasattr(page, "open_person"):
+            page.open_person(person_id)
 
     # ==================================================================
     # Folder Selection & Library Summary

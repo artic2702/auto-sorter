@@ -281,7 +281,7 @@ class PhotoGridView(QListView):
                 self.viewport().update(self.visualRect(m.index(row)))
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        idx = self.indexAt(event.pos())
+        idx = self.indexAt(event.position().toPoint())
         self.set_hovered_row(idx.row() if idx.isValid() else -1)
         super().mouseMoveEvent(event)
 
@@ -292,12 +292,13 @@ class PhotoGridView(QListView):
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self._skip_next_click_activation = False
         if event.button() == Qt.MouseButton.LeftButton:
-            idx = self.indexAt(event.pos())
+            pos = event.position().toPoint()
+            idx = self.indexAt(pos)
             if idx.isValid():
                 vr = self.visualRect(idx)
                 tile_rect = self._delegate.tile_rect_for_option(vr, idx.row())
                 heart_rect = self._delegate._heart_rect(tile_rect)
-                if heart_rect.adjusted(-4, -4, 4, 4).contains(event.pos()):
+                if heart_rect.adjusted(-4, -4, 4, 4).contains(pos):
                     row = idx.data(Qt.ItemDataRole.UserRole)
                     if row is not None:
                         self.favorite_toggled.emit(row)

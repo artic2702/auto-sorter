@@ -430,7 +430,7 @@ QComboBox {{
     color: {t.text_primary};
     border: 1px solid {t.border_control};
     border-radius: {RADIUS_CONTROL}px;
-    padding: 6px 10px;
+    padding: 6px 28px 6px 10px;
 }}
 
 QComboBox:focus {{

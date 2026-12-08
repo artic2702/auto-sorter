@@ -255,6 +255,7 @@ class DashboardPage(QWidget):
     scan_requested = Signal()
     cancel_requested = Signal()
     navigate_requested = Signal(str)
+    person_activated = Signal(int)
     photo_activated = Signal(object, object)  # (image_row, image_list)
 
     def __init__(self, main_window: "MainWindow", parent: Optional[QWidget] = None) -> None:
@@ -599,7 +600,7 @@ class DashboardPage(QWidget):
                     chip = _PersonItem(
                         p["id"], p["display_name"], p["face_count"], thumb, is_named=is_named
                     )
-                    chip.clicked.connect(lambda _pid: self.navigate_requested.emit("people"))
+                    chip.clicked.connect(self.person_activated.emit)
                     self._person_chips.append(chip)
                     self._people_row.addWidget(chip)
 

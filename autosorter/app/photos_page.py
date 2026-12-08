@@ -122,6 +122,12 @@ class _BaseGalleryPage(QWidget):
         self._sort_combo.addItem("Oldest first", "oldest")
         self._sort_combo.addItem("Name A–Z", "name")
         self._sort_combo.currentIndexChanged.connect(self._apply_sort_and_show)
+        combo_lay = QHBoxLayout(self._sort_combo)
+        combo_lay.setContentsMargins(0, 0, 8, 0)
+        combo_lay.addStretch(1)
+        self._sort_chevron = QLabel()
+        self._sort_chevron.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        combo_lay.addWidget(self._sort_chevron, alignment=Qt.AlignmentFlag.AlignVCenter)
         hdr.addWidget(self._sort_combo)
 
         self._select_btn = QPushButton("Select")
@@ -417,6 +423,9 @@ class _BaseGalleryPage(QWidget):
             self._position_action_bar()
 
     def _on_theme_changed(self, t: ThemeTokens) -> None:
+        from autosorter.app.icons import get_icon_pixmap
+
+        self._sort_chevron.setPixmap(get_icon_pixmap("chevron_down", 13, t.text_secondary))
         self._bar_fav_btn.setIcon(get_icon("favorites", 14, t.text_primary))
         self._bar_album_btn.setIcon(get_icon("albums", 14, t.text_primary))
         self._grid.viewport().update()

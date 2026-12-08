@@ -117,6 +117,9 @@ _SVG_PATHS: Dict[str, str] = {
     "chevron_right": (
         '<path d="M9 6l6 6-6 6"/>'
     ),
+    "chevron_down": (
+        '<path d="M6 9l6 6 6-6"/>'
+    ),
     "zoom_in": (
         '<circle cx="11" cy="11" r="6.5"/>'
         '<path d="M20 20l-4.2-4.2M11 8v6M8 11h6"/>'

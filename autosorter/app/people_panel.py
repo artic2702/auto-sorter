@@ -1,60 +1,63 @@
 """
-People panel — displays person cards with face thumbnails, rename, merge, and corrections.
-
-=== FEATURES IN M5 ===
-1. Grid of Person Cards with large avatar thumbnails (110x110), photo count, rename (✏️), and merge (🔗).
-2. Person Detail View:
-   - Large face thumbnails (120x120) showing all photos without truncation.
-   - Double-click any face to open the FULL original photo in the Photo Viewer!
-   - Dedicated "🔍 Full Photo" button on every face cell.
-   - Right-click any face:
-       • 🔍 View Full Photo
-       • ➕ Move to NEW Person Card... (creates a new section and shifts face)
-       • ➡️ Move to Existing Person...
-       • ❌ Not this person (Remove/Unassign)
-       • ⭐ Set as Cover Face
-   - "🔗 Merge with..." dialog with search filter and double-click to merge.
+People page — borderless circular avatar grid, inline rename, merge, hide with Undo,
+and inline Person Detail view with virtualized face grid & correction menu.
 """
 
-from pathlib import Path
-import logging
-from typing import Optional
+from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon, QMouseEvent, QPixmap
+import logging
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+
+from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
     QDialog,
+    QFileDialog,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 
-from autosorter.app.theme import STYLE_CARD_ICON_BTN
+from autosorter.app.icons import get_icon
+from autosorter.app.theme import ThemeTokens, get_theme_manager
+from autosorter.app.widgets import AvatarLabel, ElidedLabel, EmptyStateWidget
 from autosorter.core.db import Database
+
+if TYPE_CHECKING:
+    from autosorter.app.main_window import MainWindow
 
 log = logging.getLogger(__name__)
 
-# Size of face thumbnails on person cards
-CARD_FACE_SIZE = 110
+_PERSON_AVATAR_SIZE = 92
+_PERSON_TILE_MIN_W = 132
+_DETAIL_FACE_SIZE = 136
+_DETAIL_GAP = 6
 
-# Size of face thumbnails in the Person Detail panel
-DETAIL_FACE_SIZE = 120
 
+# ======================================================================
+# Dialogs: Merge & Move Face (clean neutral theme)
+# ======================================================================
 
 class MergePersonDialog(QDialog):
-    """
-    Dialog to select another person to merge into with live search filter and 1-click select.
-    """
+    """Select another person to merge into, with live search and circular avatars."""
 
     def __init__(
         self,
@@ -69,113 +72,81 @@ class MergePersonDialog(QDialog):
         self._data_folder = data_folder
         self._selected_target_id: Optional[int] = None
 
-        self.setWindowTitle(f"Merge '{source_name}' into another person")
+        self.setWindowTitle(f"Merge \"{source_name}\"")
         self.resize(400, 480)
         self._build_ui()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
-        layout.setSpacing(10)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
 
-        header_label = QLabel(
-            f"Merge all photos of <b>{self._source_name}</b> into:"
-        )
-        header_label.setStyleSheet("font-size: 14px;")
-        header_label.setWordWrap(True)
-        layout.addWidget(header_label)
+        hdr = QLabel(f"Merge all photos of \"{self._source_name}\" into:")
+        hdr.setProperty("role", "sectionTitle")
+        hdr.setWordWrap(True)
+        layout.addWidget(hdr)
 
-        # Search filter box
         self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("🔍 Type name to filter...")
-        self._search_edit.setStyleSheet(
-            "padding: 6px; font-size: 13px; background-color: #222; border: 1px solid #555; border-radius: 4px; color: #fff;"
-        )
-        self._search_edit.textChanged.connect(self._filter_list)
+        self._search_edit.setPlaceholderText("Filter by name")
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.textChanged.connect(self._populate_list)
         layout.addWidget(self._search_edit)
 
-        # List of persons
         self._list_widget = QListWidget()
-        self._list_widget.setIconSize(QSize(44, 44))
-        self._list_widget.setStyleSheet(
-            "QListWidget { background-color: #1e1e1e; border: 1px solid #444; border-radius: 6px; padding: 4px; }"
-            "QListWidget::item { padding: 8px; border-radius: 4px; color: #eee; font-size: 13px; margin-bottom: 2px; }"
-            "QListWidget::item:selected { background-color: #2E7D32; color: white; font-weight: bold; }"
-            "QListWidget::item:hover { background-color: #333; }"
-        )
+        self._list_widget.setIconSize(QSize(38, 38))
         self._list_widget.itemDoubleClicked.connect(self._on_merge_clicked)
-
         self._populate_list()
         layout.addWidget(self._list_widget, stretch=1)
 
-        # Buttons
         btn_row = QHBoxLayout()
-        btn_row.addStretch()
-
+        btn_row.addStretch(1)
         cancel_btn = QPushButton("Cancel")
-        cancel_btn.setStyleSheet("padding: 6px 16px; font-size: 13px;")
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
 
-        merge_btn = QPushButton("🔗 Merge into Selected")
-        merge_btn.setStyleSheet(
-            "background-color: #2E7D32; color: white; font-weight: bold; padding: 7px 20px; border-radius: 4px; font-size: 13px;"
-        )
+        merge_btn = QPushButton("Merge")
+        merge_btn.setProperty("variant", "primary")
         merge_btn.clicked.connect(self._on_merge_clicked)
         btn_row.addWidget(merge_btn)
-
         layout.addLayout(btn_row)
 
     def _populate_list(self) -> None:
         self._list_widget.clear()
+        query = self._search_edit.text().strip().lower()
         with Database(self._data_folder / "library.db") as db:
             persons = db.get_all_persons()
-
-            filter_text = self._search_edit.text().strip().lower()
-
             for p in persons:
                 if p["id"] == self._source_id:
                     continue
-
                 name = p["display_name"]
-                if filter_text and filter_text not in name.lower():
+                if query and query not in name.lower():
                     continue
-
                 count = p["face_count"]
-                item_text = f"  {name}  ({count} photo{'s' if count != 1 else ''})"
-                item = QListWidgetItem(item_text)
+                item = QListWidgetItem(f"{name} ({count} photo{'s' if count != 1 else ''})")
                 item.setData(Qt.ItemDataRole.UserRole, p["id"])
                 item.setData(Qt.ItemDataRole.UserRole + 1, name)
-
                 if p["cover_face_id"]:
                     c_face = db.get_face_by_id(p["cover_face_id"])
-                    if c_face and c_face["thumb_path"] and Path(c_face["thumb_path"]).exists():
+                    if c_face and c_face["thumb_path"] and Path(c_face["thumb_path"]).is_file():
                         pix = QPixmap(c_face["thumb_path"])
                         if not pix.isNull():
-                            item.setIcon(QIcon(pix))
-
+                            item.setIcon(QIcon(AvatarLabel._make_circle_pixmap(pix, 38)))
                 self._list_widget.addItem(item)
 
-    def _filter_list(self) -> None:
-        self._populate_list()
-
     def _on_merge_clicked(self) -> None:
-        current_item = self._list_widget.currentItem()
-        if not current_item:
-            QMessageBox.warning(self, "Select Person", "Please select a person to merge into.")
+        cur = self._list_widget.currentItem()
+        if not cur:
+            QMessageBox.information(self, "Select Person", "Choose a person to merge into.")
             return
-
-        target_id = current_item.data(Qt.ItemDataRole.UserRole)
-        target_name = current_item.data(Qt.ItemDataRole.UserRole + 1)
-
+        target_id = cur.data(Qt.ItemDataRole.UserRole)
+        target_name = cur.data(Qt.ItemDataRole.UserRole + 1)
         confirm = QMessageBox.question(
             self,
             "Confirm Merge",
-            f"Are you sure you want to merge '{self._source_name}' into '{target_name}'?\n\n"
-            f"All photos of '{self._source_name}' will be moved under '{target_name}'.",
+            f"Merge \"{self._source_name}\" into \"{target_name}\"?\n\n"
+            f"All photos of \"{self._source_name}\" will be combined under \"{target_name}\".",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
-
         if confirm == QMessageBox.StandardButton.Yes:
             self._selected_target_id = target_id
             self.accept()
@@ -185,9 +156,7 @@ class MergePersonDialog(QDialog):
 
 
 class MoveFaceDialog(QDialog):
-    """
-    Dialog to move a single face to an existing person or create a new person.
-    """
+    """Select an existing person or create a new person for a face."""
 
     def __init__(
         self,
@@ -207,71 +176,57 @@ class MoveFaceDialog(QDialog):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
 
-        layout.addWidget(QLabel("Select destination person:"))
+        lbl = QLabel("Choose destination person:")
+        lbl.setProperty("role", "sectionTitle")
+        layout.addWidget(lbl)
 
         self._list_widget = QListWidget()
-        self._list_widget.setIconSize(QSize(40, 40))
-        self._list_widget.setStyleSheet(
-            "QListWidget { background-color: #222; border: 1px solid #444; border-radius: 6px; padding: 4px; }"
-            "QListWidget::item { padding: 8px; border-radius: 4px; color: #eee; font-size: 13px; }"
-            "QListWidget::item:selected { background-color: #1976D2; color: white; font-weight: bold; }"
-        )
+        self._list_widget.setIconSize(QSize(36, 36))
         self._list_widget.itemDoubleClicked.connect(self._on_move_clicked)
 
-        # First option: Create New Person
-        new_item = QListWidgetItem("➕  Create New Person...")
+        new_item = QListWidgetItem("Create new person...")
         new_item.setData(Qt.ItemDataRole.UserRole, -1)
         self._list_widget.addItem(new_item)
 
         with Database(self._data_folder / "library.db") as db:
-            persons = db.get_all_persons()
-
-            for p in persons:
+            for p in db.get_all_persons():
                 if p["id"] == self._current_person_id:
                     continue
-
                 count = p["face_count"]
-                item_text = f"👤  {p['display_name']} ({count} photos)"
-                item = QListWidgetItem(item_text)
+                item = QListWidgetItem(f"{p['display_name']} ({count} photos)")
                 item.setData(Qt.ItemDataRole.UserRole, p["id"])
-
                 if p["cover_face_id"]:
                     c_face = db.get_face_by_id(p["cover_face_id"])
-                    if c_face and c_face["thumb_path"] and Path(c_face["thumb_path"]).exists():
+                    if c_face and c_face["thumb_path"] and Path(c_face["thumb_path"]).is_file():
                         pix = QPixmap(c_face["thumb_path"])
                         if not pix.isNull():
-                            item.setIcon(QIcon(pix))
-
+                            item.setIcon(QIcon(AvatarLabel._make_circle_pixmap(pix, 36)))
                 self._list_widget.addItem(item)
+
         layout.addWidget(self._list_widget, stretch=1)
 
         btn_row = QHBoxLayout()
-        btn_row.addStretch()
-
+        btn_row.addStretch(1)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
 
-        move_btn = QPushButton("Move Face")
-        move_btn.setStyleSheet(
-            "background-color: #1976D2; color: white; font-weight: bold; padding: 6px 18px; border-radius: 4px;"
-        )
+        move_btn = QPushButton("Move")
+        move_btn.setProperty("variant", "primary")
         move_btn.clicked.connect(self._on_move_clicked)
         btn_row.addWidget(move_btn)
-
         layout.addLayout(btn_row)
 
     def _on_move_clicked(self) -> None:
         item = self._list_widget.currentItem()
         if not item:
             return
-
         val = item.data(Qt.ItemDataRole.UserRole)
         if val == -1:
-            name, ok = QInputDialog.getText(self, "New Person", "Enter name for new person:")
+            name, ok = QInputDialog.getText(self, "New Person", "Name for new person:")
             if ok and name.strip():
                 self._create_new_name = name.strip()
                 self._target_person_id = -1
@@ -284,303 +239,383 @@ class MoveFaceDialog(QDialog):
         return self._target_person_id, self._create_new_name
 
 
-class FaceCellWidget(QWidget):
-    """
-    Individual large face thumbnail cell with double-click to view full photo,
-    dedicated "Full Photo" button, and right-click menu.
-    """
+# ======================================================================
+# Virtualized Face Grid for Person Detail View
+# ======================================================================
 
-    open_photo_requested = Signal(int)    # (face_id)
-    unassign_requested = Signal(int)      # (face_id)
-    reassign_requested = Signal(int)      # (face_id)
-    create_new_person_requested = Signal(int)  # (face_id)
-    set_cover_requested = Signal(int)     # (face_id)
+class _FaceGridModel(QAbstractListModel):
+    def __init__(self, faces: Sequence[Any]) -> None:
+        super().__init__()
+        self._faces = list(faces)
 
-    def __init__(self, face_row, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self._face = face_row
-        self._face_id = face_row["id"]
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self._show_context_menu)
-        self._build_ui()
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self._faces)
 
-    def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(4)
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+        if role == Qt.ItemDataRole.UserRole:
+            return self._faces[index.row()]
+        return None
 
-        # Image label - transparent to mouse events so parent cell gets double-click
-        self._thumb_label = QLabel()
-        self._thumb_label.setFixedSize(DETAIL_FACE_SIZE, DETAIL_FACE_SIZE)
-        self._thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._thumb_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._thumb_label.setStyleSheet(
-            "border: 2px solid #444; border-radius: 8px; background-color: #1e1e1e;"
-        )
 
-        if self._face["thumb_path"] and Path(self._face["thumb_path"]).exists():
-            pix = QPixmap(self._face["thumb_path"])
-            if not pix.isNull():
-                self._thumb_label.setPixmap(
-                    pix.scaled(
-                        DETAIL_FACE_SIZE - 4, DETAIL_FACE_SIZE - 4,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
-            else:
-                self._thumb_label.setText("👤")
+class _FaceGridDelegate(QStyledItemDelegate):
+    def __init__(self, view: QListView) -> None:
+        super().__init__(view)
+        self._view = view
+        self._ts = _DETAIL_FACE_SIZE
+        self._cols = 5
+        self._content_w = 0
+
+    def set_metrics(self, thumb_size: int, cols: int, content_w: int) -> None:
+        self._ts = thumb_size
+        self._cols = max(1, cols)
+        self._content_w = content_w
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        return QSize(self._ts + _DETAIL_GAP, self._ts + _DETAIL_GAP)
+
+    def paint(
+        self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex
+    ) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        col = index.row() % self._cols
+        x = option.rect.x()
+        y = option.rect.y()
+        w = max(1, option.rect.width() - _DETAIL_GAP)
+        h = max(1, option.rect.height() - _DETAIL_GAP)
+        if col == self._cols - 1 and self._content_w > x:
+            w = max(1, min(w + _DETAIL_GAP + 6, self._content_w - x))
+        rect = QRect(x, y, w, h)
+
+        face = index.data(Qt.ItemDataRole.UserRole)
+        thumb_path = face["thumb_path"] if face is not None else None
+        t = get_theme_manager().tokens
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, 8, 8)
+        painter.setClipPath(path)
+
+        pm = self._get_pixmap(thumb_path, rect.size())
+        if pm is not None and not pm.isNull():
+            painter.drawPixmap(rect, pm)
         else:
-            self._thumb_label.setText("👤")
+            painter.fillRect(rect, QColor(t.bg_hover))
 
-        layout.addWidget(self._thumb_label, alignment=Qt.AlignmentFlag.AlignCenter)
+        if option.state & QStyle.StateFlag.State_MouseOver:
+            painter.fillRect(rect, QColor(0, 0, 0, 35))
 
-        # Dedicated "🔍 Full Photo" button
-        open_btn = QPushButton("🔍 Full Photo")
-        open_btn.setStyleSheet(
-            "QPushButton { font-size: 11px; padding: 2px 6px; background-color: #2b2b2b; color: #ccc; border: 1px solid #444; border-radius: 3px; }"
-            "QPushButton:hover { background-color: #388E3C; color: white; border-color: #4CAF50; }"
+        painter.setClipping(False)
+        if option.state & QStyle.StateFlag.State_HasFocus:
+            painter.setPen(QPen(QColor(t.accent), 1))
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 8, 8)
+
+        painter.restore()
+
+    @staticmethod
+    def _get_pixmap(thumb_path: Optional[str], target: QSize) -> Optional[QPixmap]:
+        if not thumb_path:
+            return None
+        key = f"face_cell:{target.width()}x{target.height()}:{thumb_path}"
+        pm = QPixmapCache.find(key)
+        if pm is not None and not pm.isNull():
+            return pm
+        raw = QPixmap(str(thumb_path))
+        if raw.isNull():
+            return None
+        scaled = raw.scaled(
+            target,
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
         )
-        open_btn.clicked.connect(lambda: self.open_photo_requested.emit(self._face_id))
-        layout.addWidget(open_btn)
-
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        """Double-click opens the full original photo!"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.open_photo_requested.emit(self._face_id)
-            event.accept()
-
-    def _show_context_menu(self, pos) -> None:
-        menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { background-color: #2b2b2b; color: #e0e0e0; border: 1px solid #444; padding: 4px; }"
-            "QMenu::item { padding: 7px 24px; font-size: 13px; border-radius: 3px; }"
-            "QMenu::item:selected { background-color: #2E7D32; color: white; }"
-            "QMenu::separator { height: 1px; background-color: #444; margin: 4px 0; }"
-        )
-
-        view_act = menu.addAction("🔍 View Full Original Photo")
-        menu.addSeparator()
-        new_person_act = menu.addAction("➕ Move to NEW Person Card...")
-        move_act = menu.addAction("➡️ Move to Existing Person...")
-        menu.addSeparator()
-        unassign_act = menu.addAction("❌ Not this person (Remove)")
-        cover_act = menu.addAction("⭐ Set as Cover Face")
-
-        action = menu.exec(self.mapToGlobal(pos))
-        if action == view_act:
-            self.open_photo_requested.emit(self._face_id)
-        elif action == new_person_act:
-            self.create_new_person_requested.emit(self._face_id)
-        elif action == move_act:
-            self.reassign_requested.emit(self._face_id)
-        elif action == unassign_act:
-            self.unassign_requested.emit(self._face_id)
-        elif action == cover_act:
-            self.set_cover_requested.emit(self._face_id)
+        cx = max(0, (scaled.width() - target.width()) // 2)
+        cy = max(0, (scaled.height() - target.height()) // 2)
+        cropped = scaled.copy(QRect(cx, cy, target.width(), target.height()))
+        QPixmapCache.insert(key, cropped)
+        return cropped
 
 
 class PersonDetailPanel(QWidget):
-    """
-    Shows all face thumbnails for a selected person with correction controls and full-photo view.
-    """
+    """Quiet Person Detail view (works inline inside PeoplePanel or standalone)."""
 
-    changed = Signal()  # Emitted when faces are unassigned, moved, or person merged
+    changed = Signal()
+    back_requested = Signal()
 
     def __init__(
         self,
-        person_row,
-        faces: list,
-        data_folder: Path,
+        person_row: Any = None,
+        faces: Optional[list] = None,
+        data_folder: Optional[Path] = None,
         parent: Optional[QWidget] = None,
+        inline_mode: bool = False,
     ) -> None:
         super().__init__(parent)
         self._person = person_row
-        self._faces = faces
+        self._faces = list(faces or [])
         self._data_folder = data_folder
+        self._inline_mode = inline_mode
         self._viewers: list = []
 
-        self.setWindowTitle(f"{person_row['display_name']} — Photos & Corrections")
-        self.resize(900, 680)
-        self.setMinimumSize(500, 400)
+        if not inline_mode and person_row is not None:
+            self.setWindowTitle(f"{person_row['display_name']} — Photos")
+            self.resize(920, 680)
+            self.setMinimumSize(520, 400)
 
         self._build_ui()
+        if self._person is not None:
+            self._bind_person(self._person, self._faces)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
+        margins = (24, 18, 24, 20) if self._inline_mode else (20, 16, 20, 16)
+        layout.setContentsMargins(*margins)
+        layout.setSpacing(14)
 
-        # Header toolbar
+        # Header row
         header = QHBoxLayout()
-        self._title_label = QLabel(
-            f"<b style='font-size: 18px;'>👤 {self._person['display_name']}</b>"
-            f"  <span style='color: #aaa; font-size: 14px;'>— {len(self._faces)} photos</span>"
-        )
-        header.addWidget(self._title_label)
-        header.addStretch()
+        header.setSpacing(12)
 
-        rename_btn = QPushButton("✏️ Rename")
-        rename_btn.setStyleSheet(
-            "background-color: #333; color: white; padding: 6px 14px; border-radius: 4px; font-size: 13px;"
-        )
-        rename_btn.clicked.connect(self._on_rename_clicked)
-        header.addWidget(rename_btn)
+        if self._inline_mode:
+            back_btn = QPushButton("People")
+            back_btn.setProperty("variant", "link")
+            back_btn.setIcon(get_icon("chevron_left", 15, get_theme_manager().tokens.text_secondary))
+            back_btn.setToolTip("Back to People")
+            back_btn.clicked.connect(self.back_requested.emit)
+            header.addWidget(back_btn)
 
-        merge_btn = QPushButton("🔗 Merge with...")
-        merge_btn.setToolTip("Merge this person card into another person")
-        merge_btn.setStyleSheet(
-            "background-color: #2E7D32; color: white; padding: 6px 16px; border-radius: 4px; font-weight: bold; font-size: 13px;"
-        )
-        merge_btn.clicked.connect(self._on_merge_clicked)
-        header.addWidget(merge_btn)
+        self._avatar = AvatarLabel(48)
+        header.addWidget(self._avatar)
 
-        recheck_btn = QPushButton("🔍 Re-check Album")
-        recheck_btn.setToolTip("Scan this album for misplaced photos and automatically shift them to their rightful owners")
-        recheck_btn.setStyleSheet(
-            "background-color: #1565C0; color: white; padding: 6px 14px; border-radius: 4px; font-weight: bold; font-size: 13px;"
-        )
-        recheck_btn.clicked.connect(self._on_recheck_clicked)
-        header.addWidget(recheck_btn)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self._name_lbl = QLabel("")
+        self._name_lbl.setProperty("role", "pageTitle")
+        title_col.addWidget(self._name_lbl)
 
-        export_btn = QPushButton("📤 Export Person")
-        export_btn.setToolTip("Export only this person's photos into an organized folder")
-        export_btn.setStyleSheet(
-            "background-color: #E65100; color: white; padding: 6px 14px; border-radius: 4px; font-weight: bold; font-size: 13px;"
-        )
-        export_btn.clicked.connect(self._on_export_person_clicked)
-        header.addWidget(export_btn)
+        self._name_edit = QLineEdit()
+        self._name_edit.setVisible(False)
+        self._name_edit.returnPressed.connect(self._commit_inline_rename)
+        self._name_edit.installEventFilter(self)
+        title_col.addWidget(self._name_edit)
 
-        delete_btn = QPushButton("🗑️ Delete Person")
-        delete_btn.setToolTip("Completely delete this person card and unassign its photos")
-        delete_btn.setStyleSheet(
-            "background-color: #C62828; color: white; padding: 6px 14px; border-radius: 4px; font-weight: bold; font-size: 13px;"
-        )
-        delete_btn.clicked.connect(self._on_delete_person_clicked)
-        header.addWidget(delete_btn)
+        self._count_lbl = QLabel("")
+        self._count_lbl.setProperty("role", "caption")
+        title_col.addWidget(self._count_lbl)
+        header.addLayout(title_col, stretch=1)
+
+        self._rename_btn = QPushButton("Rename")
+        self._rename_btn.clicked.connect(self._start_inline_rename)
+        header.addWidget(self._rename_btn)
+
+        self._merge_btn = QPushButton("Merge")
+        self._merge_btn.clicked.connect(self._on_merge_clicked)
+        header.addWidget(self._merge_btn)
+
+        self._recheck_btn = QPushButton("Check misplaced")
+        self._recheck_btn.setToolTip("Find misplaced photos in this person's album")
+        self._recheck_btn.clicked.connect(self._on_recheck_clicked)
+        header.addWidget(self._recheck_btn)
+
+        self._export_btn = QPushButton("Export")
+        self._export_btn.setProperty("variant", "primary")
+        self._export_btn.clicked.connect(self._on_export_person_clicked)
+        header.addWidget(self._export_btn)
 
         layout.addLayout(header)
 
-        # Subtitle hint
-        hint = QLabel(
-            "<span style='color: #888; font-size: 12px;'>"
-            "💡 <b>Double-click</b> any face (or click <b>🔍 Full Photo</b>) to open the original photo. "
-            "<b>Right-click</b> to remove or shift to a new person card."
-            "</span>"
-        )
+        hint = QLabel("Double-click any photo to open it full size, or right-click to reassign.")
+        hint.setProperty("role", "caption")
         layout.addWidget(hint)
 
-        # Scrollable face grid
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setStyleSheet(
-            "QScrollArea { border: 1px solid #333; border-radius: 8px; background-color: #161616; }"
-        )
+        # Virtualized face grid
+        self._face_view = QListView()
+        self._face_view.setViewMode(QListView.ViewMode.IconMode)
+        self._face_view.setResizeMode(QListView.ResizeMode.Adjust)
+        self._face_view.setUniformItemSizes(True)
+        self._face_view.setMovement(QListView.Movement.Static)
+        self._face_view.setFrameShape(QFrame.Shape.NoFrame)
+        self._face_view.setSpacing(0)
+        self._face_view.setMouseTracking(True)
+        self._face_view.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._face_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._face_view.customContextMenuRequested.connect(self._show_face_menu)
+        self._face_view.doubleClicked.connect(self._on_face_double_clicked)
 
-        self._grid_container = QWidget()
-        self._grid_container.setStyleSheet("background-color: #161616;")
-        self._grid_layout = QGridLayout(self._grid_container)
-        self._grid_layout.setSpacing(12)
-        self._grid_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self._face_delegate = _FaceGridDelegate(self._face_view)
+        self._face_view.setItemDelegate(self._face_delegate)
+        layout.addWidget(self._face_view, stretch=1)
 
-        self._populate_grid()
+    def load_person(self, person_row: Any, faces: list, data_folder: Path) -> None:
+        self._data_folder = data_folder
+        self._bind_person(person_row, faces)
 
-        self._scroll.setWidget(self._grid_container)
-        layout.addWidget(self._scroll, stretch=1)
+    def clear(self) -> None:
+        self._person = None
+        self._faces = []
+        self._face_view.setModel(None)
 
-        # Close button
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        close_btn = QPushButton("Close")
-        close_btn.setStyleSheet("padding: 6px 22px; font-size: 13px;")
-        close_btn.clicked.connect(self.close)
-        btn_row.addWidget(close_btn)
-        layout.addLayout(btn_row)
+    def _bind_person(self, person_row: Any, faces: list) -> None:
+        self._person = person_row
+        self._faces = list(faces)
 
-    def _populate_grid(self) -> None:
-        while self._grid_layout.count():
-            item = self._grid_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        cover_thumb = None
+        if self._data_folder and person_row["cover_face_id"]:
+            with Database(self._data_folder / "library.db") as db:
+                cf = db.get_face_by_id(person_row["cover_face_id"])
+                if cf:
+                    cover_thumb = cf["thumb_path"]
+        elif faces:
+            cover_thumb = faces[0]["thumb_path"]
 
-        cols = max(1, (self.width() - 60) // (DETAIL_FACE_SIZE + 24))
-        for i, face in enumerate(self._faces):
-            cell = FaceCellWidget(face)
-            cell.open_photo_requested.connect(self._on_open_full_photo)
-            cell.unassign_requested.connect(self._on_unassign_face)
-            cell.reassign_requested.connect(self._on_reassign_face)
-            cell.create_new_person_requested.connect(self._on_create_new_person_for_face)
-            cell.set_cover_requested.connect(self._on_set_cover_face)
-            self._grid_layout.addWidget(cell, i // cols, i % cols)
+        is_named = bool(person_row["name_is_user_set"])
+        display = person_row["display_name"] if is_named else "Name this person"
+        self._avatar.set_person(cover_thumb, person_row["display_name"])
+        self._name_lbl.setText(display)
+        self._name_lbl.setVisible(True)
+        self._name_edit.setVisible(False)
+        n = len(self._faces)
+        self._count_lbl.setText(f"{n} photo{'s' if n != 1 else ''}")
+
+        self._face_view.setModel(_FaceGridModel(self._faces))
+        self._sync_face_columns()
+
+    def _sync_face_columns(self) -> None:
+        w = self._face_view.width()
+        if w <= 0:
+            return
+        self._face_view.setViewportMargins(0, 0, -(_DETAIL_GAP + 8), 0)
+        cols = max(2, (w - 6 + _DETAIL_GAP) // (_DETAIL_FACE_SIZE + _DETAIL_GAP))
+        cell_w = max(96, (w - 6 + _DETAIL_GAP) // cols)
+        thumb_w = cell_w - _DETAIL_GAP
+        self._face_delegate.set_metrics(thumb_w, cols, max(100, w - 6))
+        self._face_view.setGridSize(QSize(cell_w, cell_w))
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if hasattr(self, "_grid_layout") and self._faces:
-            self._populate_grid()
+        self._sync_face_columns()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._name_edit:
+            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self._name_edit.setVisible(False)
+                self._name_lbl.setVisible(True)
+                return True
+            if event.type() == QEvent.Type.FocusOut and self._name_edit.isVisible():
+                self._commit_inline_rename()
+        return super().eventFilter(obj, event)
+
+    def _start_inline_rename(self) -> None:
+        if self._person is None:
+            return
+        self._name_lbl.setVisible(False)
+        self._name_edit.setText(self._person["display_name"])
+        self._name_edit.setVisible(True)
+        self._name_edit.setFocus()
+        self._name_edit.selectAll()
+
+    def _commit_inline_rename(self) -> None:
+        if self._person is None or self._data_folder is None:
+            return
+        new_name = self._name_edit.text().strip()
+        self._name_edit.setVisible(False)
+        self._name_lbl.setVisible(True)
+        if new_name and new_name != self._person["display_name"]:
+            with Database(self._data_folder / "library.db") as db:
+                db.rename_person(self._person["id"], new_name)
+            self._reload_data()
 
     def _reload_data(self) -> None:
+        if self._person is None or self._data_folder is None:
+            return
         with Database(self._data_folder / "library.db") as db:
             person = db.get_person_by_id(self._person["id"])
             if not person:
                 self.changed.emit()
-                self.close()
+                if self._inline_mode:
+                    self.back_requested.emit()
+                else:
+                    self.close()
                 return
-
-            self._person = person
-            self._faces = list(db.get_faces_for_person(self._person["id"]))
-
-        self._title_label.setText(
-            f"<b style='font-size: 18px;'>👤 {self._person['display_name']}</b>"
-            f"  <span style='color: #aaa; font-size: 14px;'>— {len(self._faces)} photos</span>"
-        )
-        self._populate_grid()
+            faces = db.get_faces_for_person(person["id"])
+        self._bind_person(person, faces)
         self.changed.emit()
 
-    def _on_open_full_photo(self, face_id: int) -> None:
-        """Open the full original photo in PhotoViewer."""
+    def _on_face_double_clicked(self, index: QModelIndex) -> None:
+        face = index.data(Qt.ItemDataRole.UserRole)
+        if face is not None:
+            self._open_full_photo(face["id"])
+
+    def _show_face_menu(self, pos) -> None:
+        idx = self._face_view.indexAt(pos)
+        if not idx.isValid():
+            return
+        face = idx.data(Qt.ItemDataRole.UserRole)
+        if face is None:
+            return
+        face_id = face["id"]
+
+        menu = QMenu(self)
+        view_act = menu.addAction("View full photo")
+        menu.addSeparator()
+        new_act = menu.addAction("Move to new person...")
+        move_act = menu.addAction("Move to existing person...")
+        menu.addSeparator()
+        cover_act = menu.addAction("Set as cover photo")
+        unassign_act = menu.addAction("Not this person")
+
+        act = menu.exec(self._face_view.viewport().mapToGlobal(pos))
+        if act == view_act:
+            self._open_full_photo(face_id)
+        elif act == new_act:
+            self._create_new_person_for_face(face_id)
+        elif act == move_act:
+            self._reassign_face(face_id)
+        elif act == cover_act:
+            self._set_cover_face(face_id)
+        elif act == unassign_act:
+            self._unassign_face(face_id)
+
+    def _open_full_photo(self, face_id: int) -> None:
+        if self._data_folder is None:
+            return
         with Database(self._data_folder / "library.db") as db:
             face = db.get_face_by_id(face_id)
             if not face:
                 return
-
             img_row = db.get_image_by_id(face["image_id"])
             if not img_row:
                 return
-
-            img_path = img_row["path"]
             faces = db.get_faces_for_image(face["image_id"])
 
         from autosorter.app.photo_viewer import PhotoViewer
-        viewer = PhotoViewer(img_path, faces, data_folder=self._data_folder)
+
+        viewer = PhotoViewer(img_row["path"], faces, data_folder=self._data_folder)
         viewer.changed.connect(self._reload_data)
         viewer.show()
         self._viewers.append(viewer)
 
-    def _on_rename_clicked(self) -> None:
-        new_name, ok = QInputDialog.getText(
-            self, "Rename Person", "Enter new name for this person:", text=self._person["display_name"]
-        )
-        if ok and new_name.strip():
-            with Database(self._data_folder / "library.db") as db:
-                db.rename_person(self._person["id"], new_name.strip())
-            self._reload_data()
-
-    def _on_create_new_person_for_face(self, face_id: int) -> None:
-        name, ok = QInputDialog.getText(
-            self, "New Person Card", "Enter name for new person card:"
-        )
+    def _create_new_person_for_face(self, face_id: int) -> None:
+        if self._data_folder is None:
+            return
+        name, ok = QInputDialog.getText(self, "New Person", "Name for new person:")
         if ok and name.strip():
             with Database(self._data_folder / "library.db") as db:
                 db.create_person_for_face(face_id, name.strip())
             self._reload_data()
 
-    def _on_unassign_face(self, face_id: int) -> None:
+    def _unassign_face(self, face_id: int) -> None:
+        if self._data_folder is None:
+            return
         with Database(self._data_folder / "library.db") as db:
             db.unassign_face(face_id)
         self._reload_data()
 
-    def _on_reassign_face(self, face_id: int) -> None:
+    def _reassign_face(self, face_id: int) -> None:
+        if self._data_folder is None or self._person is None:
+            return
         dialog = MoveFaceDialog(self._person["id"], self._data_folder, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             target_id, new_name = dialog.get_result()
@@ -591,12 +626,16 @@ class PersonDetailPanel(QWidget):
                     db.reassign_face(face_id, target_id)
             self._reload_data()
 
-    def _on_set_cover_face(self, face_id: int) -> None:
+    def _set_cover_face(self, face_id: int) -> None:
+        if self._data_folder is None or self._person is None:
+            return
         with Database(self._data_folder / "library.db") as db:
             db.update_person_cover(self._person["id"], face_id)
         self._reload_data()
 
     def _on_merge_clicked(self) -> None:
+        if self._data_folder is None or self._person is None:
+            return
         dialog = MergePersonDialog(
             self._person["id"], self._person["display_name"], self._data_folder, self
         )
@@ -604,395 +643,568 @@ class PersonDetailPanel(QWidget):
             target_id = dialog.get_selected_target_id()
             if target_id:
                 with Database(self._data_folder / "library.db") as db:
-                    db.merge_persons(source_person_id=self._person["id"], target_person_id=target_id)
+                    db.merge_persons(self._person["id"], target_id)
                 self.changed.emit()
-                self.close()
+                if self._inline_mode:
+                    self.back_requested.emit()
+                else:
+                    self.close()
 
     def _on_recheck_clicked(self) -> None:
-        """Scan this album for misplaced faces and shift them to better matching persons."""
+        if self._data_folder is None or self._person is None:
+            return
         from autosorter.core.cluster import clean_up_person_album
+
         with Database(self._data_folder / "library.db") as db:
             summary = clean_up_person_album(db, self._person["id"])
-
         if not summary:
             QMessageBox.information(
-                self,
-                "Album Verified",
-                f"All photos in {self._person['display_name']} are correctly placed!\nNo misfiled photos were found.",
+                self, "Checked", f"All photos in {self._person['display_name']} match."
             )
             return
-
-        lines = [f"• Shifted {count} photo(s) to <b>{name}</b>" for name, count in summary.items()]
-        msg = f"<b>Re-check complete!</b><br><br>" + "<br>".join(lines)
-        QMessageBox.information(self, "Re-Check Complete", msg)
+        lines = [f"Moved {cnt} photo(s) to {name}" for name, cnt in summary.items()]
+        QMessageBox.information(self, "Misplaced Photos Moved", "\n".join(lines))
         self._reload_data()
 
-    def _on_delete_person_clicked(self) -> None:
-        """Completely delete this person card and unassign its photos."""
-        reply = QMessageBox.question(
-            self,
-            "Delete Person",
-            f"Are you sure you want to completely delete '{self._person['display_name']}'?\n\n"
-            f"This will remove the person card and unassign all {len(self._faces)} photos.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            with Database(self._data_folder / "library.db") as db:
-                db.delete_person(self._person["id"])
-            self.changed.emit()
-            self.close()
-
     def _on_export_person_clicked(self) -> None:
-        """
-        Export only this person's photos to a user-selected directory.
-
-        Workflow:
-        1. Prompts user to pick a target directory on their computer via QFileDialog.
-        2. Calls export_library with person_ids=[self._person['id']], creating
-           a dedicated subfolder (e.g. D:\\Export\\Arnav\\...).
-        3. Copies all photos containing this person, applying collision resolution
-           and skipping any files that were already exported in previous runs.
-        4. Shows a friendly summary dialog with photo counts.
-        """
-        from PySide6.QtWidgets import QFileDialog
+        if self._data_folder is None or self._person is None:
+            return
         from autosorter.core.export import export_library
 
         name = self._person["display_name"]
-        folder = QFileDialog.getExistingDirectory(
-            self, f"Select Export Destination for {name}"
-        )
+        folder = QFileDialog.getExistingDirectory(self, f"Export photos of {name}")
         if not folder:
             return
-
-        dest_root = Path(folder)
-        db_path = self._data_folder / "library.db"
-
         try:
-            with Database(db_path) as db:
-                result = export_library(
+            with Database(self._data_folder / "library.db") as db:
+                res = export_library(
                     db=db,
-                    export_root=dest_root,
+                    export_root=Path(folder),
                     person_ids=[self._person["id"]],
                     include_group=False,
                     include_unknown=False,
                     include_docs=False,
                 )
-
-            copied = result["files_copied"]
-            skipped = result["files_skipped"]
-            summary_text = f"Successfully exported {copied} photos of '{name}' to:\n{dest_root}"
-            if skipped > 0:
-                summary_text += f"\n\n({skipped} photos already existed and were skipped)"
-
-            QMessageBox.information(self, "📤 Export Complete", summary_text)
-        except Exception as e:
-            log.exception("Failed to export photos of '%s'", name)
-            QMessageBox.critical(
-                self, "Export Error", f"Failed to export photos of '{name}':\n\n{e}"
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"Exported {res['files_copied']} photos of {name} to:\n{folder}",
             )
+        except Exception as e:
+            QMessageBox.critical(self, "Export Error", str(e))
 
 
+# ======================================================================
+# Borderless Person Card for People Grid
+# ======================================================================
 
+class PersonCard(QFrame):
+    """Borderless circular avatar tile with hover actions, context menu, and inline rename."""
 
-class PersonCard(QWidget):
-    """
-    A single person card showing large cover face (110x110), name, count, and actions.
-    """
-
-    renamed = Signal(int, str)           # (person_id, new_name)
-    clicked = Signal(int)                # (person_id)
-    merge_requested = Signal(int, str)   # (person_id, display_name)
-    delete_requested = Signal(int, str)  # (person_id, display_name)
+    renamed = Signal(int, str)
+    clicked = Signal(int)
+    merge_requested = Signal(int, str)
+    hide_requested = Signal(int, str)
+    unhide_requested = Signal(int, str)
+    delete_requested = Signal(int, str)
 
     def __init__(
         self,
-        person_row,
+        person_row: Any,
         cover_thumb_path: Optional[str],
+        is_hidden: bool = False,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self._person_id = person_row["id"]
         self._display_name = person_row["display_name"]
+        self._is_named = bool(person_row["name_is_user_set"])
         self._face_count = person_row["face_count"]
         self._cover_thumb_path = cover_thumb_path
+        self._is_hidden = is_hidden
 
+        self.setProperty("interactive", "subtle")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(175, 225)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_context_menu)
+        self.setMinimumWidth(_PERSON_TILE_MIN_W)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
 
         self._build_ui()
-        self._apply_style(selected=False)
+        get_theme_manager().theme_changed.connect(self._on_theme_changed)
+        self._on_theme_changed(get_theme_manager().tokens)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
-        # --- Cover face thumbnail ---
-        self._face_label = QLabel()
-        self._face_label.setFixedSize(CARD_FACE_SIZE, CARD_FACE_SIZE)
-        self._face_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._face_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._face_label.setStyleSheet(
-            "border: 2px solid #555; border-radius: 55px; background-color: #2a2a2a;"
+        # Hover action buttons row (fixed height so avatar never shifts on hover)
+        actions_holder = QWidget()
+        actions_holder.setFixedHeight(24)
+        actions_row = QHBoxLayout(actions_holder)
+        actions_row.setContentsMargins(0, 0, 0, 0)
+        actions_row.setSpacing(2)
+        actions_row.addStretch(1)
+
+        self._rename_btn = QPushButton()
+        self._rename_btn.setProperty("variant", "icon")
+        self._rename_btn.setFixedSize(24, 24)
+        self._rename_btn.setToolTip("Rename person")
+        self._rename_btn.clicked.connect(self._start_rename)
+        actions_row.addWidget(self._rename_btn)
+
+        self._merge_btn = QPushButton()
+        self._merge_btn.setProperty("variant", "icon")
+        self._merge_btn.setFixedSize(24, 24)
+        self._merge_btn.setToolTip("Merge with another person")
+        self._merge_btn.clicked.connect(
+            lambda: self.merge_requested.emit(self._person_id, self._display_name)
         )
+        actions_row.addWidget(self._merge_btn)
 
-        if self._cover_thumb_path and Path(self._cover_thumb_path).exists():
-            pixmap = QPixmap(self._cover_thumb_path)
-            if not pixmap.isNull():
-                scaled = pixmap.scaled(
-                    CARD_FACE_SIZE - 4, CARD_FACE_SIZE - 4,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-                self._face_label.setPixmap(scaled)
-            else:
-                self._face_label.setText("👤")
-                self._face_label.setStyleSheet(self._face_label.styleSheet() + "font-size: 42px;")
+        self._hide_btn = QPushButton()
+        self._hide_btn.setProperty("variant", "icon")
+        self._hide_btn.setFixedSize(24, 24)
+        self._hide_btn.setToolTip("Unhide person" if self._is_hidden else "Hide person")
+        self._hide_btn.clicked.connect(self._on_hide_btn)
+        actions_row.addWidget(self._hide_btn)
+
+        self._action_btns = [self._rename_btn, self._merge_btn, self._hide_btn]
+        for b in self._action_btns:
+            b.setVisible(False)
+        layout.addWidget(actions_holder)
+
+        # Circular avatar
+        self._avatar = AvatarLabel(_PERSON_AVATAR_SIZE)
+        self._avatar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._avatar.set_person(self._cover_thumb_path, self._display_name)
+        layout.addWidget(self._avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        # Name label or "Name this person"
+        shown_text = self._display_name if self._is_named else "Name this person"
+        self._name_label = ElidedLabel(shown_text, Qt.TextElideMode.ElideRight)
+        self._name_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        if self._is_named:
+            self._name_label.setStyleSheet("font-size: 13px; font-weight: 500;")
         else:
-            self._face_label.setText("👤")
-            self._face_label.setStyleSheet(self._face_label.styleSheet() + "font-size: 42px;")
-
-        layout.addWidget(self._face_label, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        # --- Name label ---
-        self._name_label = QLabel(self._display_name)
-        self._name_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._name_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._name_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #e0e0e0;")
-        self._name_label.setWordWrap(True)
+            self._name_label.setProperty("role", "caption")
+        self._name_label.setToolTip(
+            self._display_name if self._is_named else f"{self._display_name} — click rename to name"
+        )
         layout.addWidget(self._name_label)
 
-        # --- Name editor ---
+        # Inline name editor
         self._name_edit = QLineEdit(self._display_name)
-        self._name_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._name_edit.setStyleSheet(
-            "font-size: 14px; font-weight: bold; padding: 3px; "
-            "border: 1px solid #4CAF50; border-radius: 4px; "
-            "background-color: #1a1a1a; color: #e0e0e0;"
-        )
+        self._name_edit.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self._name_edit.setVisible(False)
         self._name_edit.returnPressed.connect(self._finish_rename)
+        self._name_edit.installEventFilter(self)
         layout.addWidget(self._name_edit)
 
-        # --- Bottom toolbar: Count + Action buttons ---
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(4)
-
+        # Photo count
         count_text = f"{self._face_count} photo{'s' if self._face_count != 1 else ''}"
+        if self._is_hidden:
+            count_text = f"{count_text} · hidden"
         self._count_label = QLabel(count_text)
+        self._count_label.setProperty("role", "caption")
+        self._count_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self._count_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._count_label.setStyleSheet("font-size: 12px; color: #888;")
-        bottom_row.addWidget(self._count_label)
+        layout.addWidget(self._count_label)
 
-        bottom_row.addStretch()
+    def _on_hide_btn(self) -> None:
+        if self._is_hidden:
+            self.unhide_requested.emit(self._person_id, self._display_name)
+        else:
+            self.hide_requested.emit(self._person_id, self._display_name)
 
-        self._merge_btn = QPushButton("🔗")
-        self._merge_btn.setFixedSize(24, 24)
-        self._merge_btn.setToolTip("Merge this person into another")
-        self._merge_btn.setStyleSheet(STYLE_CARD_ICON_BTN)
-        self._merge_btn.clicked.connect(self._on_merge_clicked)
-        bottom_row.addWidget(self._merge_btn)
+    def set_hovered(self, hovered: bool) -> None:
+        self.setProperty("hovered", hovered)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        for b in self._action_btns:
+            b.setVisible(hovered)
 
-        self._rename_btn = QPushButton("✏️")
-        self._rename_btn.setFixedSize(24, 24)
-        self._rename_btn.setToolTip("Rename this person")
-        self._rename_btn.setStyleSheet(STYLE_CARD_ICON_BTN)
-        self._rename_btn.clicked.connect(self._start_rename)
-        bottom_row.addWidget(self._rename_btn)
+    def enterEvent(self, event) -> None:
+        for b in self._action_btns:
+            b.setVisible(True)
+        super().enterEvent(event)
 
-        self._delete_btn = QPushButton("🗑️")
-        self._delete_btn.setFixedSize(24, 24)
-        self._delete_btn.setToolTip("Delete this person card")
-        self._delete_btn.setStyleSheet("border: none; font-size: 13px; padding: 0; color: #aaa;")
-        self._delete_btn.clicked.connect(self._on_delete_clicked)
-        bottom_row.addWidget(self._delete_btn)
+    def leaveEvent(self, event) -> None:
+        for b in self._action_btns:
+            b.setVisible(False)
+        super().leaveEvent(event)
 
-        layout.addLayout(bottom_row)
-
-    def _on_merge_clicked(self) -> None:
-        self.merge_requested.emit(self._person_id, self._display_name)
-
-    def _on_delete_clicked(self) -> None:
-        self.delete_requested.emit(self._person_id, self._display_name)
-
-    def _apply_style(self, selected: bool = False) -> None:
-        border = "#4CAF50" if selected else "#3a3a3a"
-        self.setStyleSheet(
-            f"PersonCard {{ background-color: #2d2d2d; border: 2px solid {border}; border-radius: 12px; }}"
-        )
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._name_edit:
+            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self._name_edit.setVisible(False)
+                self._name_label.setVisible(True)
+                return True
+            if event.type() == QEvent.Type.FocusOut and self._name_edit.isVisible():
+                self._finish_rename()
+        return super().eventFilter(obj, event)
 
     def _start_rename(self) -> None:
         self._name_label.setVisible(False)
-        self._name_edit.setText(self._display_name)
+        self._name_edit.setText(self._display_name if self._is_named else "")
+        self._name_edit.setPlaceholderText("Enter name")
         self._name_edit.setVisible(True)
         self._name_edit.setFocus()
         self._name_edit.selectAll()
 
     def _finish_rename(self) -> None:
         new_name = self._name_edit.text().strip()
-        if not new_name:
-            new_name = self._display_name
-
-        self._display_name = new_name
-        self._name_label.setText(new_name)
         self._name_edit.setVisible(False)
         self._name_label.setVisible(True)
-
+        if not new_name:
+            return
+        self._display_name = new_name
+        self._is_named = True
+        self._name_label.setStyleSheet("font-size: 13px; font-weight: 500;")
+        self._name_label.setText(new_name)
+        self._avatar.set_person(self._cover_thumb_path, new_name)
         self.renamed.emit(self._person_id, new_name)
 
-    def focusOutEvent(self, event) -> None:
-        if self._name_edit.isVisible():
-            self._finish_rename()
-        super().focusOutEvent(event)
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            # Check if click was on buttons
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
             pos = event.pos()
-            if not self._merge_btn.geometry().contains(pos) and not self._rename_btn.geometry().contains(pos):
+            if not any(b.isVisible() and b.geometry().contains(pos) for b in self._action_btns):
                 self.clicked.emit(self._person_id)
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._start_rename()
 
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit(self._person_id)
+            return
+        if event.key() == Qt.Key.Key_F2:
+            self._start_rename()
+            return
+        super().keyPressEvent(event)
+
+    def _show_context_menu(self, pos) -> None:
+        menu = QMenu(self)
+        open_act = menu.addAction("Open photos")
+        rename_act = menu.addAction("Rename")
+        merge_act = menu.addAction("Merge with...")
+        hide_act = menu.addAction("Unhide person" if self._is_hidden else "Hide person")
+        menu.addSeparator()
+        del_act = menu.addAction("Delete person")
+
+        act = menu.exec(self.mapToGlobal(pos))
+        if act == open_act:
+            self.clicked.emit(self._person_id)
+        elif act == rename_act:
+            self._start_rename()
+        elif act == merge_act:
+            self.merge_requested.emit(self._person_id, self._display_name)
+        elif act == hide_act:
+            self._on_hide_btn()
+        elif act == del_act:
+            self.delete_requested.emit(self._person_id, self._display_name)
+
+    def _on_theme_changed(self, t: ThemeTokens) -> None:
+        self._rename_btn.setIcon(get_icon("edit", 14, t.text_secondary))
+        self._merge_btn.setIcon(get_icon("merge", 14, t.text_secondary))
+        self._hide_btn.setIcon(
+            get_icon("eye" if self._is_hidden else "eye_off", 14, t.text_secondary)
+        )
+
+
+# ======================================================================
+# Main People Panel (Grid + Inline Detail View)
+# ======================================================================
 
 class PeoplePanel(QWidget):
-    """
-    Main people panel — shows person cards in a scrollable grid with merge & corrections.
-    """
+    """People page with borderless avatar grid, inline rename, merge, hide+undo, and detail view."""
 
     def __init__(
         self,
-        data_folder: Path,
+        data_folder: Optional[Path] = None,
         parent: Optional[QWidget] = None,
+        main_window: Optional["MainWindow"] = None,
     ) -> None:
         super().__init__(parent)
         self._data_folder = data_folder
-        self._detail_windows: list = []
+        self._mw = main_window
+        self._cards: List[PersonCard] = []
+        self._show_hidden = False
+        self._last_cols = 0
 
         self._build_ui()
 
-    def set_data_folder(self, data_folder: Path) -> None:
-        """Update the data folder and close any open child windows."""
-        self._data_folder = data_folder
-        for window in self._detail_windows:
-            try:
-                window.close()
-            except Exception:
-                pass
-        self._detail_windows.clear()
-
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # Header row
-        header_row = QHBoxLayout()
-        self._title_label = QLabel("<b style='font-size: 16px;'>👤 People</b>")
-        header_row.addWidget(self._title_label)
-        header_row.addStretch()
+        self._stack = QStackedWidget()
+        outer.addWidget(self._stack, stretch=1)
 
-        refresh_btn = QPushButton("🔄 Refresh")
-        refresh_btn.setFixedHeight(28)
-        refresh_btn.clicked.connect(self.load_persons)
-        header_row.addWidget(refresh_btn)
+        # Page 0: People grid
+        grid_page = QWidget()
+        layout = QVBoxLayout(grid_page)
+        layout.setContentsMargins(24, 18, 24, 20)
+        layout.setSpacing(14)
 
-        layout.addLayout(header_row)
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(10)
 
-        # Scrollable card grid
+        title = QLabel("People")
+        title.setProperty("role", "pageTitle")
+        hdr.addWidget(title)
+
+        self._count_lbl = QLabel("0 people")
+        self._count_lbl.setProperty("role", "caption")
+        hdr.addWidget(self._count_lbl, alignment=Qt.AlignmentFlag.AlignBottom)
+
+        hdr.addStretch(1)
+
+        self._hidden_toggle_btn = QPushButton("")
+        self._hidden_toggle_btn.setProperty("variant", "link")
+        self._hidden_toggle_btn.setProperty("edge", "right")
+        self._hidden_toggle_btn.setVisible(False)
+        self._hidden_toggle_btn.clicked.connect(self._toggle_show_hidden)
+        hdr.addWidget(self._hidden_toggle_btn)
+
+        layout.addLayout(hdr)
+
+        self._empty = EmptyStateWidget(
+            "No people grouped yet. Scan your photo folder to detect and group faces.",
+            "Go to Home",
+        )
+        self._empty.action_triggered.connect(
+            lambda: self._mw.navigate_to("home") if self._mw else None
+        )
+        layout.addWidget(self._empty, stretch=1)
+
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
-        self._scroll.setStyleSheet("QScrollArea { border: none; }")
-
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._grid_container = QWidget()
         self._grid_layout = QGridLayout(self._grid_container)
-        self._grid_layout.setSpacing(12)
+        self._grid_layout.setContentsMargins(0, 0, 0, 0)
+        self._grid_layout.setSpacing(10)
         self._grid_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-
         self._scroll.setWidget(self._grid_container)
         layout.addWidget(self._scroll, stretch=1)
 
-    def load_persons(self) -> None:
-        while self._grid_layout.count():
-            item = self._grid_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        self._stack.addWidget(grid_page)
 
-        db_path = self._data_folder / "library.db"
-        if not db_path.is_file():
+        # Page 1: Inline Person Detail view
+        self._detail_view = PersonDetailPanel(inline_mode=True)
+        self._detail_view.back_requested.connect(self._show_grid_view)
+        self._detail_view.changed.connect(self._on_detail_changed)
+        self._stack.addWidget(self._detail_view)
+
+    def set_data_folder(self, data_folder: Optional[Path]) -> None:
+        self._data_folder = data_folder
+        self._show_grid_view()
+
+    def on_folder_changed(self) -> None:
+        self._data_folder = self._mw.data_folder if self._mw else None
+        self._show_hidden = False
+        self._detail_view.clear()
+        self._show_grid_view()
+        self.refresh()
+
+    def on_hide(self) -> None:
+        self._clear_cards()
+        self._detail_view.clear()
+
+    def refresh(self) -> None:
+        if self._mw is not None:
+            self._data_folder = self._mw.data_folder
+        self.load_persons()
+
+    def open_person(self, person_id: int) -> None:
+        if self._data_folder is None:
             return
-
-        with Database(db_path) as db:
-            persons = db.get_all_persons()
-
-            if not persons:
-                placeholder = QLabel(
-                    "<span style='color: gray; font-size: 13px;'>"
-                    "No people discovered yet. Run 'Identify People' first."
-                    "</span>"
-                )
-                self._grid_layout.addWidget(placeholder, 0, 0)
-                self._title_label.setText("<b style='font-size: 16px;'>👤 People</b>")
-                return
-
-            self._title_label.setText(
-                f"<b style='font-size: 16px;'>👤 People</b>"
-                f"  <span style='color: gray;'>({len(persons)} people found)</span>"
-            )
-
-            cols = max(1, (self.width() - 40) // 185)
-            for i, person in enumerate(persons):
-                cover_thumb = None
-                if person["cover_face_id"]:
-                    cover_face = db.get_face_by_id(person["cover_face_id"])
-                    if cover_face:
-                        cover_thumb = cover_face["thumb_path"]
-
-                card = PersonCard(person, cover_thumb)
-                card.renamed.connect(self._on_person_renamed)
-                card.clicked.connect(self._on_person_clicked)
-                card.merge_requested.connect(self._on_card_merge_requested)
-                card.delete_requested.connect(self._on_card_delete_requested)
-
-                row = i // cols
-                col = i % cols
-                self._grid_layout.addWidget(card, row, col)
-
-    def _on_person_renamed(self, person_id: int, new_name: str) -> None:
-        with Database(self._data_folder / "library.db") as db:
-            db.rename_person(person_id, new_name)
-
-    def _on_person_clicked(self, person_id: int) -> None:
         with Database(self._data_folder / "library.db") as db:
             person = db.get_person_by_id(person_id)
+            if not person:
+                return
             faces = db.get_faces_for_person(person_id)
+        self._detail_view.load_person(person, faces, self._data_folder)
+        self._stack.setCurrentWidget(self._detail_view)
 
-        if person is None:
+    def _show_grid_view(self) -> None:
+        self._stack.setCurrentIndex(0)
+
+    def _on_detail_changed(self) -> None:
+        self.load_persons()
+        if self._mw is not None:
+            self._mw._update_library_summary()
+
+    def _toggle_show_hidden(self) -> None:
+        self._show_hidden = not self._show_hidden
+        self.load_persons()
+
+    def load_persons(self) -> None:
+        self._clear_cards()
+        if self._data_folder is None or not (self._data_folder / "library.db").is_file():
+            self._count_lbl.setText("0 people")
+            self._hidden_toggle_btn.setVisible(False)
+            self._empty.setVisible(True)
+            self._scroll.setVisible(False)
             return
 
-        detail = PersonDetailPanel(person, faces, self._data_folder)
-        detail.changed.connect(self.load_persons)
-        detail.show()
-        self._detail_windows.append(detail)
+        store = self._mw.collections_store if self._mw else None
+        try:
+            with Database(self._data_folder / "library.db") as db:
+                all_persons = db.get_all_persons()
+                face_ids_map: Dict[int, set] = {}
+                if store is not None and store.list_hidden_people():
+                    for p in all_persons:
+                        face_ids_map[p["id"]] = {
+                            f["id"] for f in db.get_faces_for_person(p["id"])
+                        }
 
-    def _on_card_merge_requested(self, person_id: int, display_name: str) -> None:
+                if store is not None:
+                    visible_persons, hidden_cnt = store.filter_visible_persons(
+                        all_persons, face_ids_map or None
+                    )
+                else:
+                    visible_persons, hidden_cnt = list(all_persons), 0
+
+                display_list = list(all_persons) if self._show_hidden else visible_persons
+
+                if not display_list:
+                    self._count_lbl.setText("0 people")
+                    self._hidden_toggle_btn.setVisible(hidden_cnt > 0)
+                    if hidden_cnt > 0:
+                        self._hidden_toggle_btn.setText(f"Show hidden ({hidden_cnt})")
+                    self._empty.setVisible(True)
+                    self._scroll.setVisible(False)
+                    return
+
+                self._empty.setVisible(False)
+                self._scroll.setVisible(True)
+                n = len(visible_persons)
+                self._count_lbl.setText(f"{n} {'person' if n == 1 else 'people'}")
+
+                if hidden_cnt > 0:
+                    self._hidden_toggle_btn.setVisible(True)
+                    self._hidden_toggle_btn.setText(
+                        "Hide hidden" if self._show_hidden else f"Show hidden ({hidden_cnt})"
+                    )
+                else:
+                    self._hidden_toggle_btn.setVisible(False)
+                    self._show_hidden = False
+
+                for p in display_list:
+                    cover_thumb = None
+                    if p["cover_face_id"]:
+                        cf = db.get_face_by_id(p["cover_face_id"])
+                        if cf:
+                            cover_thumb = cf["thumb_path"]
+                    is_hid = bool(
+                        store is not None
+                        and store.is_person_hidden(p["id"], face_ids_map.get(p["id"]))
+                    )
+                    card = PersonCard(p, cover_thumb, is_hidden=is_hid)
+                    card.renamed.connect(self._on_person_renamed)
+                    card.clicked.connect(self.open_person)
+                    card.merge_requested.connect(self._on_merge_requested)
+                    card.hide_requested.connect(self._on_hide_requested)
+                    card.unhide_requested.connect(self._on_unhide_requested)
+                    card.delete_requested.connect(self._on_delete_requested)
+                    self._cards.append(card)
+        except Exception:
+            log.exception("Failed loading People grid")
+
+        self._relayout_cards(force=True)
+
+    def _relayout_cards(self, force: bool = False) -> None:
+        if not self._cards:
+            return
+        avail = max(240, self._scroll.viewport().width())
+        cols = max(2, (avail + 10) // (_PERSON_TILE_MIN_W + 10))
+        if cols == self._last_cols and not force:
+            return
+        self._last_cols = cols
+        while self._grid_layout.count():
+            self._grid_layout.takeAt(0)
+        for i, card in enumerate(self._cards):
+            self._grid_layout.addWidget(card, i // cols, i % cols)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._relayout_cards()
+
+    def _clear_cards(self) -> None:
+        self._cards.clear()
+        self._last_cols = 0
+        while self._grid_layout.count():
+            item = self._grid_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _on_person_renamed(self, person_id: int, new_name: str) -> None:
+        if self._data_folder is None:
+            return
+        with Database(self._data_folder / "library.db") as db:
+            db.rename_person(person_id, new_name)
+        if self._mw:
+            self._mw.show_toast(f"Renamed to \"{new_name}\".")
+
+    def _on_merge_requested(self, person_id: int, display_name: str) -> None:
+        if self._data_folder is None:
+            return
         dialog = MergePersonDialog(person_id, display_name, self._data_folder, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             target_id = dialog.get_selected_target_id()
             if target_id:
                 with Database(self._data_folder / "library.db") as db:
-                    db.merge_persons(source_person_id=person_id, target_person_id=target_id)
+                    db.merge_persons(person_id, target_id)
                 self.load_persons()
+                if self._mw:
+                    self._mw._update_library_summary()
+                    self._mw.show_toast(f"Merged \"{display_name}\".")
 
-    def _on_card_delete_requested(self, person_id: int, display_name: str) -> None:
+    def _on_hide_requested(self, person_id: int, display_name: str) -> None:
+        if self._data_folder is None or self._mw is None:
+            return
+        with Database(self._data_folder / "library.db") as db:
+            fids = [f["id"] for f in db.get_faces_for_person(person_id)]
+        store = self._mw.collections_store
+        store.hide_person(person_id, display_name, face_ids=fids)
+        self.load_persons()
+        self._mw._update_library_summary()
+
+        def _undo() -> None:
+            store.unhide_person(person_id)
+            self.load_persons()
+            self._mw._update_library_summary()
+
+        self._mw.show_toast(f"Hid \"{display_name}\".", undo_callback=_undo)
+
+    def _on_unhide_requested(self, person_id: int, display_name: str) -> None:
+        if self._mw is None:
+            return
+        self._mw.collections_store.unhide_person(person_id)
+        self.load_persons()
+        self._mw._update_library_summary()
+        self._mw.show_toast(f"Restored \"{display_name}\".")
+
+    def _on_delete_requested(self, person_id: int, display_name: str) -> None:
+        if self._data_folder is None:
+            return
         reply = QMessageBox.question(
             self,
             "Delete Person",
-            f"Are you sure you want to completely delete '{display_name}'?\n\n"
-            "This will remove the person card and unassign all its photos.",
+            f"Delete \"{display_name}\" and unassign all their photos?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1000,3 +1212,6 @@ class PeoplePanel(QWidget):
             with Database(self._data_folder / "library.db") as db:
                 db.delete_person(person_id)
             self.load_persons()
+            if self._mw:
+                self._mw._update_library_summary()
+                self._mw.show_toast(f"Deleted \"{display_name}\".")
