@@ -118,12 +118,12 @@ _SVG_PATHS: Dict[str, str] = {
         '<path d="M6 9l6 6 6-6"/>'
     ),
     "zoom_in": (
-        '<circle cx="11" cy="11" r="6.5"/>'
-        '<path d="M20 20l-4.2-4.2M11 8v6M8 11h6"/>'
+        '<circle cx="10.5" cy="10.5" r="7"/>'
+        '<path d="M20.5 20.5l-4.9-4.9M10.5 7.2v6.6M7.2 10.5h6.6"/>'
     ),
     "zoom_out": (
-        '<circle cx="11" cy="11" r="6.5"/>'
-        '<path d="M20 20l-4.2-4.2M8 11h6"/>'
+        '<circle cx="10.5" cy="10.5" r="7"/>'
+        '<path d="M20.5 20.5l-4.9-4.9M7.2 10.5h6.6"/>'
     ),
     "info": (
         '<circle cx="12" cy="12" r="9"/>'

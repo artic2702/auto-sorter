@@ -390,6 +390,10 @@ QPushButton[variant="link"][edge="right"] {{
     padding: 3px 0px 3px 6px;
 }}
 
+QPushButton[variant="link"][edge="left"] {{
+    padding: 3px 6px 3px 0px;
+}}
+
 QPushButton[variant="icon"] {{
     background-color: transparent;
     border: none;

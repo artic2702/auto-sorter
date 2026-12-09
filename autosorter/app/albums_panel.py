@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-_ALBUM_TILE_W = 176
+_ALBUM_TILE_W = 172
 _ALBUM_THUMB_W = 160
 _ALBUM_THUMB_H = 120
 
@@ -267,7 +267,7 @@ class _AlbumTile(QFrame):
             self.customContextMenuRequested.connect(self._show_menu)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 4, 8, 8)
+        layout.setContentsMargins(6, 6, 6, 8)
         layout.setSpacing(6)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
 
@@ -506,11 +506,11 @@ class AlbumsPanel(QWidget):
         # Page 0: Overview
         overview = QWidget()
         ov_layout = QVBoxLayout(overview)
-        ov_layout.setContentsMargins(24, 18, 24, 20)
+        ov_layout.setContentsMargins(18, 18, 18, 20)
         ov_layout.setSpacing(14)
 
         hdr = QHBoxLayout()
-        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setContentsMargins(6, 0, 6, 0)
         hdr.setSpacing(10)
         title = QLabel("Albums")
         title.setProperty("role", "pageTitle")
@@ -549,11 +549,12 @@ class AlbumsPanel(QWidget):
         sm_lay.setSpacing(10)
         sm_hdr = QLabel("Smart albums")
         sm_hdr.setProperty("role", "sectionTitle")
+        sm_hdr.setContentsMargins(6, 0, 6, 0)
         sm_lay.addWidget(sm_hdr)
         self._smart_grid = QGridLayout()
         self._smart_grid.setContentsMargins(0, 0, 0, 0)
-        self._smart_grid.setHorizontalSpacing(14)
-        self._smart_grid.setVerticalSpacing(14)
+        self._smart_grid.setHorizontalSpacing(8)
+        self._smart_grid.setVerticalSpacing(8)
         self._smart_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         sm_lay.addLayout(self._smart_grid)
         sb_lay.addWidget(self._smart_sec)
@@ -565,11 +566,12 @@ class AlbumsPanel(QWidget):
         cu_lay.setSpacing(10)
         cu_hdr = QLabel("Your albums")
         cu_hdr.setProperty("role", "sectionTitle")
+        cu_hdr.setContentsMargins(6, 0, 6, 0)
         cu_lay.addWidget(cu_hdr)
         self._custom_grid = QGridLayout()
         self._custom_grid.setContentsMargins(0, 0, 0, 0)
-        self._custom_grid.setHorizontalSpacing(14)
-        self._custom_grid.setVerticalSpacing(14)
+        self._custom_grid.setHorizontalSpacing(8)
+        self._custom_grid.setVerticalSpacing(8)
         self._custom_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         cu_lay.addLayout(self._custom_grid)
         sb_lay.addWidget(self._custom_sec)
@@ -591,6 +593,7 @@ class AlbumsPanel(QWidget):
 
         back_btn = QPushButton("Albums")
         back_btn.setProperty("variant", "link")
+        back_btn.setProperty("edge", "left")
         back_btn.setIcon(get_icon("chevron_left", 15, get_theme_manager().tokens.text_secondary))
         back_btn.setToolTip("Back to Albums")
         back_btn.clicked.connect(self._show_overview)
@@ -733,7 +736,7 @@ class AlbumsPanel(QWidget):
 
     def _relayout_tiles(self, force: bool = False) -> None:
         avail = max(240, self._scroll.viewport().width())
-        cols = max(2, (avail + 14) // (_ALBUM_TILE_W + 14))
+        cols = max(2, (avail + 8) // (_ALBUM_TILE_W + 8))
         if cols == self._last_cols and not force:
             return
         self._last_cols = cols

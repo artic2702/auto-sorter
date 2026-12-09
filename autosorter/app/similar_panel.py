@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from autosorter.app.icons import get_icon_pixmap
 from autosorter.app.theme import ThemeTokens, get_theme_manager
 from autosorter.app.widgets import AvatarLabel, ElidedLabel, EmptyStateWidget
 from autosorter.core.db import Database
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 TOP_K = 24
-_RESULT_CELL_W = 128
+_RESULT_CELL_W = 124
 _RESULT_THUMB_SZ = 112
 
 
@@ -110,6 +111,7 @@ class _SimilarResultTile(QFrame):
     ) -> None:
         super().__init__(parent)
         self._image_id = image_id
+        self._thumb_path = thumb_path
         self.setProperty("interactive", "subtle")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -118,16 +120,18 @@ class _SimilarResultTile(QFrame):
         self.setToolTip("Click to view full photo")
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 4, 8, 8)
+        lay.setContentsMargins(6, 6, 6, 8)
         lay.setSpacing(5)
         lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
 
-        img_lbl = QLabel()
-        img_lbl.setFixedSize(_RESULT_THUMB_SZ, _RESULT_THUMB_SZ)
-        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        img_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._set_rounded_thumb(img_lbl, thumb_path)
-        lay.addWidget(img_lbl)
+        self._img_lbl = QLabel()
+        self._img_lbl.setFixedSize(_RESULT_THUMB_SZ, _RESULT_THUMB_SZ)
+        self._img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._img_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._set_rounded_thumb(self._img_lbl, thumb_path)
+        lay.addWidget(self._img_lbl)
+
+        get_theme_manager().theme_changed.connect(self._on_theme_changed)
 
         pct = max(0, min(100, int(round(similarity * 100))))
         score_lbl = QLabel(f"{pct}% match")
@@ -140,6 +144,9 @@ class _SimilarResultTile(QFrame):
         who_lbl.setProperty("role", "caption")
         who_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lay.addWidget(who_lbl)
+
+    def _on_theme_changed(self, _t: ThemeTokens) -> None:
+        self._set_rounded_thumb(self._img_lbl, self._thumb_path)
 
     @staticmethod
     def _set_rounded_thumb(lbl: QLabel, thumb_path: Optional[str]) -> None:
@@ -169,11 +176,13 @@ class _SimilarResultTile(QFrame):
                     p.end()
                     QPixmapCache.insert(key, pm)
             if pm is not None and not pm.isNull():
+                lbl.setStyleSheet("background: transparent;")
                 lbl.setPixmap(pm)
                 return
 
         t = get_theme_manager().tokens
         lbl.setStyleSheet(f"background-color: {t.bg_hover}; border-radius: 8px;")
+        lbl.setPixmap(get_icon_pixmap("person", 26, t.text_secondary))
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
@@ -211,11 +220,11 @@ class SimilarPanel(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 18, 24, 20)
+        root.setContentsMargins(18, 18, 18, 20)
         root.setSpacing(14)
 
         hdr = QHBoxLayout()
-        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setContentsMargins(6, 0, 6, 0)
         hdr.setSpacing(10)
 
         title = QLabel("Similar")
@@ -248,11 +257,12 @@ class SimilarPanel(QWidget):
         pk_lay.setSpacing(8)
         pk_hdr = QLabel("Choose a face to match")
         pk_hdr.setProperty("role", "sectionTitle")
+        pk_hdr.setContentsMargins(6, 0, 6, 0)
         pk_lay.addWidget(pk_hdr)
 
         self._picker_row_w = QWidget()
         self._picker_row = QHBoxLayout(self._picker_row_w)
-        self._picker_row.setContentsMargins(0, 0, 0, 0)
+        self._picker_row.setContentsMargins(6, 0, 6, 0)
         self._picker_row.setSpacing(8)
         self._picker_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
         pk_lay.addWidget(self._picker_row_w)
@@ -260,7 +270,7 @@ class SimilarPanel(QWidget):
 
         # Query summary row
         q_row = QHBoxLayout()
-        q_row.setContentsMargins(0, 0, 0, 0)
+        q_row.setContentsMargins(6, 0, 6, 0)
         q_row.setSpacing(12)
         self._query_avatar = AvatarLabel(56)
         q_row.addWidget(self._query_avatar)
@@ -282,15 +292,19 @@ class SimilarPanel(QWidget):
         q_row.addWidget(self._open_query_btn)
         c_lay.addLayout(q_row)
 
+        div_row = QHBoxLayout()
+        div_row.setContentsMargins(6, 0, 6, 0)
         div = QFrame()
         div.setObjectName("SectionDivider")
         div.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         div.setFrameShape(QFrame.Shape.NoFrame)
         div.setFixedHeight(1)
-        c_lay.addWidget(div)
+        div_row.addWidget(div)
+        c_lay.addLayout(div_row)
 
         res_hdr = QLabel("Closest matches")
         res_hdr.setProperty("role", "sectionTitle")
+        res_hdr.setContentsMargins(6, 0, 6, 0)
         c_lay.addWidget(res_hdr)
 
         self._scroll = QScrollArea()
@@ -299,8 +313,8 @@ class SimilarPanel(QWidget):
         self._grid_container = QWidget()
         self._grid = QGridLayout(self._grid_container)
         self._grid.setContentsMargins(0, 0, 0, 0)
-        self._grid.setHorizontalSpacing(12)
-        self._grid.setVerticalSpacing(14)
+        self._grid.setHorizontalSpacing(8)
+        self._grid.setVerticalSpacing(8)
         self._grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self._scroll.setWidget(self._grid_container)
         c_lay.addWidget(self._scroll, stretch=1)
@@ -419,6 +433,7 @@ class SimilarPanel(QWidget):
                 )
                 tile.clicked.connect(self._open_image_by_id)
                 self._result_tiles.append(tile)
+            self._relayout_picker()
             self._relayout_results(force=True)
         except Exception:
             log.exception("Failed loading Similar faces")
@@ -469,11 +484,27 @@ class SimilarPanel(QWidget):
             for i in order
         ]
 
+    def _relayout_picker(self) -> None:
+        if not self._picker_chips:
+            return
+        avail = max(280, self.width() - 48)
+        max_chips = max(3, (avail + 8) // 90)
+        sel_idx = next(
+            (i for i, ch in enumerate(self._picker_chips) if ch._face_id == self._query_face_id),
+            0,
+        )
+        shown = 0
+        for i, chip in enumerate(self._picker_chips):
+            keep = i == sel_idx or shown < max_chips - (1 if sel_idx >= max_chips else 0)
+            chip.setVisible(keep)
+            if keep:
+                shown += 1
+
     def _relayout_results(self, force: bool = False) -> None:
         if not self._result_tiles:
             return
         avail = max(240, self._scroll.viewport().width())
-        cols = max(2, (avail + 12) // (_RESULT_CELL_W + 12))
+        cols = max(2, (avail + 8) // (_RESULT_CELL_W + 8))
         if len(self._result_tiles) > cols and len(self._result_tiles) % cols == 1 and cols > 2:
             cols -= 1
         if cols == self._last_cols and not force:
@@ -486,6 +517,7 @@ class SimilarPanel(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        self._relayout_picker()
         self._relayout_results()
 
     def _clear_results(self) -> None:
