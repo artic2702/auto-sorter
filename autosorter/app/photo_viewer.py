@@ -1,23 +1,34 @@
 """
-Photo viewer — displays a full-size image with interactive face bounding boxes.
+Dark immersive Photo Viewer for Auto-Sorter.
 
-=== WHAT CHANGED IN M5? ===
-M5: Clicking a face bounding box opens an action menu:
-  - View assigned person name
-  - "Assign / Move to Person..."
-  - "Not this person" (unassign)
-  - "Set as Cover Face"
-  - "Find Similar Faces"
+Features:
+- Dark neutral canvas (#111113) with quiet top toolbar
+- Arrow-key navigation (Left / Right) across the current photo list
+- Zoom in / out / Fit + mouse wheel zoom
+- Face tags overlay toggle with click-to-assign/move/unassign/similar menu
+- Favorite heart button
+- Toggleable Info drawer (file details, dimensions, date, people)
 """
 
-import json
-from pathlib import Path
-from typing import List, Optional, Tuple
+from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen, QPixmap
+from pathlib import Path
+from typing import Any, Callable, List, Optional, Tuple
+
+from PySide6.QtCore import QPoint, QRect, Qt, QWheelEvent, Signal
+from PySide6.QtGui import (
+    QColor,
+    QImage,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -27,64 +38,59 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from autosorter.app.collections_store import CollectionsStore
+from autosorter.app.icons import get_icon
+from autosorter.app.widgets import ElidedLabel
 from autosorter.core.db import Database
 from autosorter.core.thumbnailer import _read_image_safe
 
 
-# Colors for face bounding boxes (cycle through these for multiple faces)
-_FACE_COLORS = [
-    QColor(0, 255, 100),    # green
-    QColor(255, 100, 0),    # orange
-    QColor(0, 150, 255),    # blue
-    QColor(255, 50, 200),   # pink
-    QColor(255, 255, 0),    # yellow
-    QColor(150, 0, 255),    # purple
-    QColor(0, 255, 255),    # cyan
-    QColor(255, 0, 0),      # red
-]
+class _ViewerCanvas(QLabel):
+    """Displays scaled photo + optional interactive face bounding boxes."""
 
+    face_clicked = Signal(dict, QPoint)
+    zoom_wheel = Signal(int)
 
-class ClickableImageLabel(QLabel):
-    """
-    A QLabel that detects clicks on face bounding boxes.
-    """
-
-    def __init__(self, parent_viewer: "PhotoViewer", parent=None):
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self._parent_viewer = parent_viewer
         self._face_rects: List[Tuple[QRect, dict]] = []
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setStyleSheet("background-color: #111113; color: #a8a8b0;")
 
     def set_face_rects(self, rects: List[Tuple[QRect, dict]]) -> None:
-        """Store the face rectangles for hit testing."""
         self._face_rects = rects
+        self.setCursor(
+            Qt.CursorShape.PointingHandCursor if rects else Qt.CursorShape.ArrowCursor
+        )
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        """Check if the click landed on a face box."""
-        click_pos = event.pos()
+        if event.button() == Qt.MouseButton.LeftButton and self._face_rects:
+            pm = self.pixmap()
+            if pm is not None and not pm.isNull():
+                pos = event.position().toPoint()
+                ox = (self.width() - pm.width()) // 2
+                oy = (self.height() - pm.height()) // 2
+                ax = pos.x() - ox
+                ay = pos.y() - oy
+                for rect, face_row in self._face_rects:
+                    if rect.contains(ax, ay):
+                        self.face_clicked.emit(face_row, event.globalPosition().toPoint())
+                        return
+        super().mousePressEvent(event)
 
-        pixmap = self.pixmap()
-        if pixmap is None or pixmap.isNull():
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        delta = event.angleDelta().y()
+        if delta != 0:
+            self.zoom_wheel.emit(1 if delta > 0 else -1)
+            event.accept()
             return
-
-        offset_x = (self.width() - pixmap.width()) // 2
-        offset_y = (self.height() - pixmap.height()) // 2
-
-        adjusted_x = click_pos.x() - offset_x
-        adjusted_y = click_pos.y() - offset_y
-
-        for rect, face_row in self._face_rects:
-            if rect.contains(adjusted_x, adjusted_y):
-                self._parent_viewer._on_face_clicked(face_row, event.globalPosition().toPoint())
-                return
+        super().wheelEvent(event)
 
 
 class PhotoViewer(QWidget):
-    """
-    A window that displays a photo with interactive face detection overlays.
-    """
+    """Dark immersive photo viewer with arrow navigation, zoom, info drawer, and face tags."""
 
-    changed = Signal()  # Emitted when face assignments are changed
+    changed = Signal()
 
     def __init__(
         self,
@@ -92,189 +98,431 @@ class PhotoViewer(QWidget):
         faces: list,
         data_folder: Optional[Path] = None,
         parent: Optional[QWidget] = None,
+        image_list: Optional[List[Any]] = None,
+        collections_store: Optional[CollectionsStore] = None,
+        on_favorite_changed: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(parent)
-
-        self._image_path = image_path
-        self._faces = [f for f in faces if f["det_score"] >= 0]
         self._data_folder = data_folder
+        self._collections = collections_store or (
+            CollectionsStore(data_folder) if data_folder else None
+        )
+        self._on_favorite_changed = on_favorite_changed
         self._similar_panels: list = []
 
-        self.setWindowTitle(f"Photo Viewer — {Path(image_path).name}")
-        self.resize(920, 720)
-        self.setMinimumSize(400, 300)
+        self._image_list: List[Any] = list(image_list or [])
+        self._current_index: int = self._find_index(image_path)
+        self._image_path: str = image_path
+        self._faces: list = [f for f in faces if f["det_score"] >= 0]
+
+        self._raw_pixmap: Optional[QPixmap] = None
+        self._zoom_mode: str = "fit"  # "fit" or "custom"
+        self._zoom_factor: float = 1.0
+        self._show_face_tags: bool = True
+        self._show_info: bool = False
+
+        self.setWindowTitle(Path(image_path).name)
+        self.resize(1040, 760)
+        self.setMinimumSize(640, 440)
+        self.setStyleSheet("PhotoViewer { background-color: #111113; color: #f3f3f4; }")
 
         self._build_ui()
+        self._load_current_image()
+
+    def _find_index(self, image_path: str) -> int:
+        norm = str(Path(image_path))
+        for i, row in enumerate(self._image_list):
+            if str(Path(row["path"])) == norm:
+                return i
+        return -1
+
+    # ==================================================================
+    # UI Construction
+    # ==================================================================
 
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # Info bar
-        info_bar = QHBoxLayout()
-        info_bar.setContentsMargins(12, 8, 12, 8)
-
-        face_count = len(self._faces)
-        face_text = f"{face_count} face{'s' if face_count != 1 else ''} detected"
-        click_hint = " — click any face box to view or reassign person" if face_count > 0 else ""
-        self._info_label = QLabel(
-            f"📷 <b>{Path(self._image_path).name}</b>  —  {face_text}{click_hint}"
+        # Top toolbar
+        toolbar = QFrame()
+        toolbar.setFixedHeight(48)
+        toolbar.setStyleSheet(
+            "QFrame { background-color: #18181b; border-bottom: 1px solid rgba(255,255,255,0.08); }"
+            "QPushButton { background: transparent; border: none; border-radius: 6px; "
+            "color: #f3f3f4; padding: 5px 8px; font-size: 12px; }"
+            "QPushButton:hover { background-color: rgba(255,255,255,0.08); }"
+            "QPushButton:checked { background-color: rgba(59,130,246,0.18); color: #ffffff; }"
+            "QPushButton:disabled { color: #5e5e66; }"
         )
-        self._info_label.setStyleSheet("font-size: 13px;")
-        info_bar.addWidget(self._info_label)
+        tb = QHBoxLayout(toolbar)
+        tb.setContentsMargins(14, 6, 14, 6)
+        tb.setSpacing(6)
 
-        info_bar.addStretch()
+        self._title_lbl = ElidedLabel(Path(self._image_path).name, Qt.TextElideMode.ElideMiddle)
+        self._title_lbl.setStyleSheet("font-size: 13px; font-weight: 600; color: #f3f3f4;")
+        tb.addWidget(self._title_lbl, stretch=1)
 
-        close_btn = QPushButton("✕ Close")
+        # Navigation arrows
+        self._prev_btn = QPushButton()
+        self._prev_btn.setIcon(get_icon("chevron_left", 16, "#f3f3f4"))
+        self._prev_btn.setToolTip("Previous photo (Left arrow)")
+        self._prev_btn.clicked.connect(lambda: self._step(-1))
+        tb.addWidget(self._prev_btn)
+
+        self._next_btn = QPushButton()
+        self._next_btn.setIcon(get_icon("chevron_right", 16, "#f3f3f4"))
+        self._next_btn.setToolTip("Next photo (Right arrow)")
+        self._next_btn.clicked.connect(lambda: self._step(1))
+        tb.addWidget(self._next_btn)
+
+        # Zoom controls
+        self._zoom_out_btn = QPushButton()
+        self._zoom_out_btn.setIcon(get_icon("zoom_out", 16, "#f3f3f4"))
+        self._zoom_out_btn.setToolTip("Zoom out (-)")
+        self._zoom_out_btn.clicked.connect(lambda: self._adjust_zoom(0.8))
+        tb.addWidget(self._zoom_out_btn)
+
+        self._zoom_lbl = QPushButton("Fit")
+        self._zoom_lbl.setToolTip("Reset zoom to fit (0)")
+        self._zoom_lbl.clicked.connect(self._reset_zoom_fit)
+        tb.addWidget(self._zoom_lbl)
+
+        self._zoom_in_btn = QPushButton()
+        self._zoom_in_btn.setIcon(get_icon("zoom_in", 16, "#f3f3f4"))
+        self._zoom_in_btn.setToolTip("Zoom in (+)")
+        self._zoom_in_btn.clicked.connect(lambda: self._adjust_zoom(1.25))
+        tb.addWidget(self._zoom_in_btn)
+
+        # Face tags toggle
+        self._tags_btn = QPushButton("Face tags")
+        self._tags_btn.setIcon(get_icon("tag", 15, "#f3f3f4"))
+        self._tags_btn.setCheckable(True)
+        self._tags_btn.setChecked(True)
+        self._tags_btn.setToolTip("Toggle face tags overlay (T)")
+        self._tags_btn.toggled.connect(self._toggle_face_tags)
+        tb.addWidget(self._tags_btn)
+
+        # Favorite button
+        self._fav_btn = QPushButton()
+        self._fav_btn.setToolTip("Add to favorites (F)")
+        self._fav_btn.clicked.connect(self._toggle_favorite)
+        tb.addWidget(self._fav_btn)
+
+        # Info drawer toggle
+        self._info_btn = QPushButton()
+        self._info_btn.setIcon(get_icon("info", 16, "#f3f3f4"))
+        self._info_btn.setCheckable(True)
+        self._info_btn.setToolTip("Photo info (I)")
+        self._info_btn.toggled.connect(self._toggle_info_drawer)
+        tb.addWidget(self._info_btn)
+
+        # Close
+        close_btn = QPushButton()
+        close_btn.setIcon(get_icon("close", 16, "#f3f3f4"))
+        close_btn.setToolTip("Close viewer (Esc)")
         close_btn.clicked.connect(self.close)
-        info_bar.addWidget(close_btn)
+        tb.addWidget(close_btn)
 
-        layout.addLayout(info_bar)
+        root.addWidget(toolbar)
 
-        # Scrollable image area
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Main split: Canvas + Info Drawer
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
 
-        self._image_label = ClickableImageLabel(self)
-        self._image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._image_label.setStyleSheet("background-color: #1a1a1a;")
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._scroll.setStyleSheet("QScrollArea { background-color: #111113; border: none; }")
 
-        scroll.setWidget(self._image_label)
-        layout.addWidget(scroll)
+        self._canvas = _ViewerCanvas()
+        self._canvas.face_clicked.connect(self._on_face_clicked)
+        self._canvas.zoom_wheel.connect(self._on_wheel_zoom)
+        self._scroll.setWidget(self._canvas)
+        body.addWidget(self._scroll, stretch=1)
 
-        self._load_and_draw()
+        # Info drawer
+        self._info_drawer = QFrame()
+        self._info_drawer.setFixedWidth(260)
+        self._info_drawer.setStyleSheet(
+            "QFrame { background-color: #18181b; border-left: 1px solid rgba(255,255,255,0.08); }"
+            "QLabel { color: #f3f3f4; background: transparent; border: none; }"
+        )
+        drawer_layout = QVBoxLayout(self._info_drawer)
+        drawer_layout.setContentsMargins(16, 16, 16, 16)
+        drawer_layout.setSpacing(10)
 
-    def _load_and_draw(self) -> None:
+        drawer_title = QLabel("Details")
+        drawer_title.setStyleSheet("font-size: 13px; font-weight: 600;")
+        drawer_layout.addWidget(drawer_title)
+
+        self._info_details_lbl = QLabel("")
+        self._info_details_lbl.setWordWrap(True)
+        self._info_details_lbl.setStyleSheet("font-size: 12px; color: #a8a8b0; line-height: 1.5;")
+        drawer_layout.addWidget(self._info_details_lbl)
+
+        self._info_people_lbl = QLabel("")
+        self._info_people_lbl.setWordWrap(True)
+        self._info_people_lbl.setStyleSheet("font-size: 12px; color: #f3f3f4;")
+        drawer_layout.addWidget(self._info_people_lbl)
+
+        drawer_layout.addStretch(1)
+        self._info_drawer.setVisible(False)
+        body.addWidget(self._info_drawer)
+
+        root.addLayout(body, stretch=1)
+
+    # ==================================================================
+    # Image Loading, Zoom & Navigation
+    # ==================================================================
+
+    def _current_image_row(self) -> Any:
+        if 0 <= self._current_index < len(self._image_list):
+            return self._image_list[self._current_index]
+        if self._data_folder and (self._data_folder / "library.db").is_file():
+            with Database(self._data_folder / "library.db") as db:
+                return db.get_image_by_path(self._image_path)
+        return {"path": self._image_path, "sha256": None}
+
+    def _load_current_image(self) -> None:
+        self._title_lbl.setText(Path(self._image_path).name)
+        self.setWindowTitle(Path(self._image_path).name)
+
+        has_nav = len(self._image_list) > 1
+        self._prev_btn.setVisible(has_nav)
+        self._next_btn.setVisible(has_nav)
+        self._prev_btn.setEnabled(self._current_index > 0)
+        self._next_btn.setEnabled(0 <= self._current_index < len(self._image_list) - 1)
+
+        self._update_favorite_icon()
+
         img = _read_image_safe(self._image_path)
         if img is None:
-            self._image_label.setText("❌ Could not load image")
+            self._raw_pixmap = None
+            self._canvas.set_face_rects([])
+            self._canvas.setText("Could not load image")
+            self._update_info_drawer()
             return
 
         h, w = img.shape[:2]
-        bytes_per_line = 3 * w
-        qimg = QImage(img.data, w, h, bytes_per_line, QImage.Format.Format_BGR888).copy()
-        pixmap = QPixmap.fromImage(qimg)
+        qimg = QImage(img.data, w, h, 3 * w, QImage.Format.Format_BGR888).copy()
+        self._raw_pixmap = QPixmap.fromImage(qimg)
+        self._render_pixmap()
+        self._update_info_drawer()
 
-        if pixmap.isNull():
-            self._image_label.setText("❌ Could not load image")
+    def _refresh_faces_and_names(self) -> Tuple[list, dict]:
+        names: dict = {}
+        if self._data_folder and (self._data_folder / "library.db").is_file():
+            with Database(self._data_folder / "library.db") as db:
+                if 0 <= self._current_index < len(self._image_list):
+                    img_id = self._image_list[self._current_index]["id"]
+                    self._faces = [f for f in db.get_faces_for_image(img_id) if f["det_score"] >= 0]
+                else:
+                    fresh = []
+                    for f in self._faces:
+                        ref = db.get_face_by_id(f["id"])
+                        fresh.append(ref if ref else f)
+                    self._faces = fresh
+                for f in self._faces:
+                    pid = f["person_id"]
+                    if pid and pid not in names:
+                        p = db.get_person_by_id(pid)
+                        if p:
+                            names[pid] = (
+                                p["display_name"] if p["name_is_user_set"] else "Name this person"
+                            )
+        return self._faces, names
+
+    def _render_pixmap(self) -> None:
+        if self._raw_pixmap is None or self._raw_pixmap.isNull():
             return
 
-        max_w = max(800, self.width() - 40)
-        max_h = max(600, self.height() - 80)
-        display_pixmap = pixmap.scaled(
-            max_w, max_h,
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
+        vp = self._scroll.viewport().size()
+        avail_w = max(200, vp.width() - 16)
+        avail_h = max(200, vp.height() - 16)
 
-        scale_x = display_pixmap.width() / pixmap.width()
-        scale_y = display_pixmap.height() / pixmap.height()
+        if self._zoom_mode == "fit":
+            display = self._raw_pixmap.scaled(
+                avail_w,
+                avail_h,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._zoom_factor = display.width() / max(1, self._raw_pixmap.width())
+            self._zoom_lbl.setText("Fit")
+        else:
+            target_w = max(40, int(round(self._raw_pixmap.width() * self._zoom_factor)))
+            target_h = max(40, int(round(self._raw_pixmap.height() * self._zoom_factor)))
+            display = self._raw_pixmap.scaled(
+                target_w,
+                target_h,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._zoom_lbl.setText(f"{int(round(self._zoom_factor * 100))}%")
 
+        faces, names = self._refresh_faces_and_names()
         face_rects: List[Tuple[QRect, dict]] = []
 
-        # Refresh faces from DB to get latest person assignments
-        if self._data_folder:
-            db_path = self._data_folder / "library.db"
-            if db_path.exists():
-                with Database(db_path) as db:
-                    fresh_faces = []
-                    for f in self._faces:
-                        refreshed = db.get_face_by_id(f["id"])
-                        fresh_faces.append(refreshed if refreshed else f)
-                    self._faces = fresh_faces
+        if self._show_face_tags and faces:
+            sx = display.width() / max(1, self._raw_pixmap.width())
+            sy = display.height() / max(1, self._raw_pixmap.height())
+            painter = QPainter(display)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            fm = painter.fontMetrics()
 
-        if self._faces:
-            painter = QPainter(display_pixmap)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for face in faces:
+                x = int(face["bbox_x"] * sx)
+                y = int(face["bbox_y"] * sy)
+                w = int(face["bbox_w"] * sx)
+                h = int(face["bbox_h"] * sy)
+                rect = QRect(x, y, w, h)
+                face_rects.append((rect, face))
 
-            db = Database(self._data_folder / "library.db") if self._data_folder else None
-
-            for i, face in enumerate(self._faces):
-                color = _FACE_COLORS[i % len(_FACE_COLORS)]
-                pen = QPen(color)
-                pen.setWidth(3)
+                pen = QPen(QColor("#3b82f6"), 2)
                 painter.setPen(pen)
+                painter.drawRoundedRect(rect, 4, 4)
 
-                x = int(face["bbox_x"] * scale_x)
-                y = int(face["bbox_y"] * scale_y)
-                w = int(face["bbox_w"] * scale_x)
-                h = int(face["bbox_h"] * scale_y)
-
-                painter.drawRect(x, y, w, h)
-                face_rects.append((QRect(x, y, w, h), face))
-
-                # Person name or confidence tag
-                person_name = None
-                if db and face["person_id"]:
-                    p = db.get_person_by_id(face["person_id"])
-                    if p:
-                        person_name = p["display_name"]
-
-                tag_text = person_name if person_name else f"{face['det_score']:.0%}"
-                painter.setPen(QPen(color))
-                text_y = y - 6 if y > 22 else y + 16
-                painter.drawText(x + 2, text_y, tag_text)
-
-                # Landmarks
-                if face["landmarks"]:
-                    try:
-                        landmarks = json.loads(face["landmarks"])
-                        painter.setPen(QPen(QColor(0, 255, 0), 2))
-                        for lm_x, lm_y in landmarks:
-                            px = int(lm_x * scale_x)
-                            py = int(lm_y * scale_y)
-                            painter.drawEllipse(px - 3, py - 3, 6, 6)
-                    except (json.JSONDecodeError, TypeError):
-                        pass
-
-            if db:
-                db.close()
+                tag = names.get(face["person_id"]) or "Unknown"
+                tw = fm.horizontalAdvance(tag) + 12
+                th = fm.height() + 4
+                ty = y - th - 4 if y > th + 6 else y + h + 4
+                pill_rect = QRect(x, ty, tw, th)
+                p = QPainterPath()
+                p.addRoundedRect(pill_rect, 4, 4)
+                painter.fillPath(p, QColor(24, 24, 27, 210))
+                painter.setPen(QColor("#f3f3f4"))
+                painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, tag)
 
             painter.end()
 
-        self._image_label.set_face_rects(face_rects)
-        self._image_label.setPixmap(display_pixmap)
+        self._canvas.set_face_rects(face_rects)
+        self._canvas.setPixmap(display)
+
+    def _step(self, delta: int) -> None:
+        if not self._image_list:
+            return
+        nxt = self._current_index + delta
+        if 0 <= nxt < len(self._image_list):
+            self._current_index = nxt
+            self._image_path = self._image_list[nxt]["path"]
+            self._zoom_mode = "fit"
+            self._load_current_image()
+
+    def _adjust_zoom(self, mult: float) -> None:
+        self._zoom_mode = "custom"
+        self._zoom_factor = max(0.15, min(4.0, self._zoom_factor * mult))
+        self._render_pixmap()
+
+    def _reset_zoom_fit(self) -> None:
+        self._zoom_mode = "fit"
+        self._render_pixmap()
+
+    def _on_wheel_zoom(self, direction: int) -> None:
+        self._adjust_zoom(1.15 if direction > 0 else 0.87)
+
+    def _toggle_face_tags(self, checked: bool) -> None:
+        self._show_face_tags = checked
+        self._render_pixmap()
+
+    def _toggle_info_drawer(self, checked: bool) -> None:
+        self._show_info = checked
+        self._info_drawer.setVisible(checked)
+        self._update_info_drawer()
+        self._render_pixmap()
+
+    def _update_info_drawer(self) -> None:
+        if not self._show_info:
+            return
+        p = Path(self._image_path)
+        size_txt = "Unknown"
+        if p.is_file():
+            b = p.stat().st_size
+            size_txt = f"{b / (1024 * 1024):.1f} MB" if b >= 1024 * 1024 else f"{b // 1024} KB"
+        dims = (
+            f"{self._raw_pixmap.width()} × {self._raw_pixmap.height()}"
+            if self._raw_pixmap and not self._raw_pixmap.isNull()
+            else "Unknown"
+        )
+        row = self._current_image_row()
+        taken = row["taken_at"] if row is not None and "taken_at" in row.keys() and row["taken_at"] else "Not recorded"
+        self._info_details_lbl.setText(
+            f"File: {p.name}\n"
+            f"Folder: {p.parent.name}\n"
+            f"Size: {size_txt}\n"
+            f"Dimensions: {dims}\n"
+            f"Date: {taken}"
+        )
+
+        faces, names = self._refresh_faces_and_names()
+        if not faces:
+            self._info_people_lbl.setText("Faces: None detected")
+        else:
+            labels = [names.get(f["person_id"], "Unknown") for f in faces]
+            self._info_people_lbl.setText(f"People ({len(faces)}): " + ", ".join(labels))
+
+    # ==================================================================
+    # Favorites & Face Context Menu
+    # ==================================================================
+
+    def _update_favorite_icon(self) -> None:
+        is_fav = False
+        if self._collections is not None:
+            row = self._current_image_row()
+            if row is not None:
+                is_fav = self._collections.is_favorite(row)
+        icon_name = "favorites_filled" if is_fav else "favorites"
+        color = "#3b82f6" if is_fav else "#f3f3f4"
+        self._fav_btn.setIcon(get_icon(icon_name, 16, color))
+        self._fav_btn.setToolTip(
+            "Remove from favorites (F)" if is_fav else "Add to favorites (F)"
+        )
+
+    def _toggle_favorite(self) -> None:
+        if self._collections is None:
+            return
+        row = self._current_image_row()
+        if row is None:
+            return
+        self._collections.toggle_favorite(row)
+        self._update_favorite_icon()
+        if self._on_favorite_changed is not None:
+            self._on_favorite_changed()
 
     def _on_face_clicked(self, face_row: dict, global_pos: QPoint) -> None:
-        """Called when a face bounding box is clicked."""
         if not self._data_folder:
             return
-
         face_id = face_row["id"]
         with Database(self._data_folder / "library.db") as db:
             fresh_face = db.get_face_by_id(face_id)
             if not fresh_face:
                 return
-
             person_name = "Unassigned"
             if fresh_face["person_id"]:
                 person = db.get_person_by_id(fresh_face["person_id"])
                 if person:
                     person_name = person["display_name"]
 
-        # Build context popup menu
         menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { background-color: #2b2b2b; color: #e0e0e0; border: 1px solid #444; }"
-            "QMenu::item { padding: 6px 20px; }"
-            "QMenu::item:selected { background-color: #4CAF50; color: white; }"
-        )
-
-        title_act = menu.addAction(f"👤 Person: {person_name}")
+        title_act = menu.addAction(f"Person: {person_name}")
         title_act.setEnabled(False)
         menu.addSeparator()
-
-        assign_act = menu.addAction("➡️ Assign / Move to Person...")
-        unassign_act = menu.addAction("❌ Remove from Person (Unassign)") if fresh_face["person_id"] else None
-        cover_act = menu.addAction("⭐ Set as Cover Face") if fresh_face["person_id"] else None
+        assign_act = menu.addAction("Assign / Move to person...")
+        unassign_act = (
+            menu.addAction("Not this person") if fresh_face["person_id"] else None
+        )
+        cover_act = (
+            menu.addAction("Set as cover photo") if fresh_face["person_id"] else None
+        )
         menu.addSeparator()
-        similar_act = menu.addAction("🔍 Find Similar Faces")
+        similar_act = menu.addAction("Find similar faces")
 
         action = menu.exec(global_pos)
-
         if action == assign_act:
             from autosorter.app.people_panel import MoveFaceDialog
+
             dialog = MoveFaceDialog(fresh_face["person_id"], self._data_folder, self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 target_id, new_name = dialog.get_result()
@@ -283,23 +531,67 @@ class PhotoViewer(QWidget):
                         db.create_person_for_face(face_id, new_name)
                     elif target_id and target_id > 0:
                         db.reassign_face(face_id, target_id)
-                self._load_and_draw()
+                self._render_pixmap()
+                self._update_info_drawer()
                 self.changed.emit()
-
         elif action == unassign_act and unassign_act is not None:
             with Database(self._data_folder / "library.db") as db:
                 db.unassign_face(face_id)
-            self._load_and_draw()
+            self._render_pixmap()
+            self._update_info_drawer()
             self.changed.emit()
-
         elif action == cover_act and cover_act is not None:
             with Database(self._data_folder / "library.db") as db:
                 db.update_person_cover(fresh_face["person_id"], face_id)
-            self._load_and_draw()
             self.changed.emit()
-
         elif action == similar_act:
             from autosorter.app.similar_panel import SimilarPanel
+
             panel = SimilarPanel(self._data_folder, face_id)
             panel.show()
             self._similar_panels.append(panel)
+
+    # ==================================================================
+    # Keyboard & Resize
+    # ==================================================================
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        k = event.key()
+        if k == Qt.Key.Key_Left:
+            self._step(-1)
+            return
+        if k == Qt.Key.Key_Right:
+            self._step(1)
+            return
+        if k == Qt.Key.Key_Escape:
+            self.close()
+            return
+        if k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self._adjust_zoom(1.25)
+            return
+        if k == Qt.Key.Key_Minus:
+            self._adjust_zoom(0.8)
+            return
+        if k == Qt.Key.Key_0:
+            self._reset_zoom_fit()
+            return
+        if k == Qt.Key.Key_T:
+            self._tags_btn.toggle()
+            return
+        if k == Qt.Key.Key_I:
+            self._info_btn.toggle()
+            return
+        if k == Qt.Key.Key_F:
+            self._toggle_favorite()
+            return
+        super().keyPressEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._zoom_mode == "fit":
+            self._render_pixmap()
+
+    def closeEvent(self, event) -> None:
+        self._raw_pixmap = None
+        self._canvas.clear()
+        super().closeEvent(event)

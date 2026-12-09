@@ -942,7 +942,14 @@ class MainWindow(QMainWindow):
 
         from autosorter.app.photo_viewer import PhotoViewer
 
-        viewer = PhotoViewer(image_row["path"], faces, data_folder=self._data_folder)
+        viewer = PhotoViewer(
+            image_row["path"],
+            faces,
+            data_folder=self._data_folder,
+            image_list=image_list,
+            collections_store=self._collections,
+            on_favorite_changed=self._update_library_summary,
+        )
         viewer.changed.connect(self._refresh_current_page)
         viewer.show()
         self._viewers.append(viewer)
