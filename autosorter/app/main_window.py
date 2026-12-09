@@ -424,18 +424,14 @@ class MainWindow(QMainWindow):
         return PeoplePanel(self._data_folder, main_window=self)
 
     def _build_albums_page(self) -> QWidget:
-        return _LazyPlaceholderPage(
-            "Smart albums and custom albums will appear here.",
-            "Go to Home",
-            lambda: self.navigate_to("home"),
-        )
+        from autosorter.app.albums_panel import AlbumsPanel
+
+        return AlbumsPanel(self._data_folder, main_window=self)
 
     def _build_similar_page(self) -> QWidget:
-        return _LazyPlaceholderPage(
-            "Find matching faces across your library.",
-            "Go to Home",
-            lambda: self.navigate_to("home"),
-        )
+        from autosorter.app.similar_panel import SimilarPanel
+
+        return SimilarPanel(self._data_folder, main_window=self)
 
     def _build_favorites_page(self) -> QWidget:
         from autosorter.app.photos_page import FavoritesPage

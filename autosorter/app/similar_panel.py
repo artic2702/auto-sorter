@@ -1,281 +1,514 @@
 """
-"Find Similar" panel — shows the most similar faces to a selected face.
-
-=== WHAT IS THIS FILE? ===
-When the user clicks a face bounding box in the PhotoViewer, this panel
-opens and shows the top-10 most similar faces ranked by cosine similarity.
-
-This is the VISUAL PROOF that embeddings work:
-  - Same person's faces should cluster at the top (score > 0.5)
-  - Different people should have low scores (< 0.3)
-
-=== HOW THE SEARCH WORKS ===
-1. Load the "query" face's embedding from the database
-2. Load ALL embeddings from the database into a numpy matrix
-3. Compute dot product of query vs every other embedding (one operation!)
-4. Sort by similarity, take top 10
-5. Display as a grid with score labels
-
-=== WHY IS THIS FAST? ===
-Matrix multiplication! Instead of a Python loop comparing 100,000 pairs:
-  similarities = all_embeddings @ query_embedding
-This single numpy operation computes ALL similarities at once using
-optimized C code. Even with 100k faces, it takes < 50ms.
+Similar Faces page — works both standalone in the sidebar and when launched
+for a specific face from Photo Viewer.
 """
 
+from __future__ import annotations
+
+import logging
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import numpy as np
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
+from autosorter.app.theme import ThemeTokens, get_theme_manager
+from autosorter.app.widgets import AvatarLabel, ElidedLabel, EmptyStateWidget
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
 
+if TYPE_CHECKING:
+    from autosorter.app.main_window import MainWindow
 
-# How many similar faces to show
-TOP_K = 10
+log = logging.getLogger(__name__)
 
-# Similarity thresholds for color coding
-THRESHOLD_HIGH = 0.50    # Green: very likely same person
-THRESHOLD_MEDIUM = 0.30  # Yellow: possibly same person
-# Below 0.30: Red — different person
+TOP_K = 24
+_RESULT_CELL_W = 128
+_RESULT_THUMB_SZ = 112
 
 
-class SimilarPanel(QWidget):
-    """
-    A panel that shows faces similar to a query face.
+class _FacePickerChip(QFrame):
+    """Compact clickable circular face chip for picking which face to match."""
 
-    Usage:
-        panel = SimilarPanel(data_folder, query_face_id)
-        panel.show()
-    """
+    clicked = Signal(int)
 
     def __init__(
         self,
-        data_folder: Path,
-        query_face_id: int,
+        face_id: int,
+        label_text: str,
+        thumb_path: Optional[str],
+        selected: bool = False,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        self._face_id = face_id
+        self.setProperty("interactive", "subtle")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setFixedWidth(82)
 
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 6)
+        lay.setSpacing(4)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+
+        self._avatar = AvatarLabel(54)
+        self._avatar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._avatar.set_person(thumb_path, label_text)
+        lay.addWidget(self._avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        lbl = ElidedLabel(label_text, Qt.TextElideMode.ElideRight)
+        lbl.setFixedWidth(72)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lbl.setProperty("role", "caption")
+        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(lbl)
+
+        self.set_selected(selected)
+
+    def set_selected(self, selected: bool) -> None:
+        t = get_theme_manager().tokens
+        if selected:
+            self.setStyleSheet(
+                f"_FacePickerChip {{ background-color: {t.accent_tint}; "
+                f"border: 1px solid {t.accent}; border-radius: 8px; }}"
+            )
+        else:
+            self.setStyleSheet("")
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit(self._face_id)
+        super().mouseReleaseEvent(event)
+
+
+class _SimilarResultTile(QFrame):
+    """Borderless similar-face result tile with rounded crop and match percentage."""
+
+    clicked = Signal(int)
+
+    def __init__(
+        self,
+        image_id: int,
+        similarity: float,
+        thumb_path: Optional[str],
+        person_label: str,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._image_id = image_id
+        self.setProperty("interactive", "subtle")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setFixedWidth(_RESULT_CELL_W)
+        self.setToolTip("Click to view full photo")
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 4, 8, 8)
+        lay.setSpacing(5)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+
+        img_lbl = QLabel()
+        img_lbl.setFixedSize(_RESULT_THUMB_SZ, _RESULT_THUMB_SZ)
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._set_rounded_thumb(img_lbl, thumb_path)
+        lay.addWidget(img_lbl)
+
+        pct = max(0, min(100, int(round(similarity * 100))))
+        score_lbl = QLabel(f"{pct}% match")
+        score_lbl.setStyleSheet("font-size: 13px; font-weight: 500;")
+        score_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(score_lbl)
+
+        who_lbl = ElidedLabel(person_label, Qt.TextElideMode.ElideRight)
+        who_lbl.setFixedWidth(_RESULT_THUMB_SZ)
+        who_lbl.setProperty("role", "caption")
+        who_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(who_lbl)
+
+    @staticmethod
+    def _set_rounded_thumb(lbl: QLabel, thumb_path: Optional[str]) -> None:
+        if thumb_path and Path(thumb_path).is_file():
+            key = f"sim_thumb:{_RESULT_THUMB_SZ}:{thumb_path}"
+            pm = QPixmapCache.find(key)
+            if pm is None or pm.isNull():
+                raw = QPixmap(thumb_path)
+                if not raw.isNull():
+                    scaled = raw.scaled(
+                        _RESULT_THUMB_SZ,
+                        _RESULT_THUMB_SZ,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    cx = max(0, (scaled.width() - _RESULT_THUMB_SZ) // 2)
+                    cy = max(0, (scaled.height() - _RESULT_THUMB_SZ) // 2)
+                    cropped = scaled.copy(cx, cy, _RESULT_THUMB_SZ, _RESULT_THUMB_SZ)
+                    pm = QPixmap(_RESULT_THUMB_SZ, _RESULT_THUMB_SZ)
+                    pm.fill(Qt.GlobalColor.transparent)
+                    p = QPainter(pm)
+                    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    path = QPainterPath()
+                    path.addRoundedRect(0, 0, _RESULT_THUMB_SZ, _RESULT_THUMB_SZ, 8, 8)
+                    p.setClipPath(path)
+                    p.drawPixmap(0, 0, cropped)
+                    p.end()
+                    QPixmapCache.insert(key, pm)
+            if pm is not None and not pm.isNull():
+                lbl.setPixmap(pm)
+                return
+
+        t = get_theme_manager().tokens
+        lbl.setStyleSheet(f"background-color: {t.bg_hover}; border-radius: 8px;")
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit(self._image_id)
+        super().mouseReleaseEvent(event)
+
+
+class SimilarPanel(QWidget):
+    """Quiet Similar Faces page & standalone query panel."""
+
+    def __init__(
+        self,
+        data_folder: Optional[Path] = None,
+        query_face_id: Optional[int] = None,
+        parent: Optional[QWidget] = None,
+        main_window: Optional["MainWindow"] = None,
+    ) -> None:
+        super().__init__(parent)
         self._data_folder = data_folder
         self._query_face_id = query_face_id
+        self._mw = main_window
+        self._result_tiles: List[_SimilarResultTile] = []
+        self._picker_chips: List[_FacePickerChip] = []
+        self._viewers: list = []
+        self._last_cols = 0
 
-        self.setWindowTitle("Find Similar Faces")
-        self.resize(700, 500)
-        self.setMinimumSize(400, 300)
+        if main_window is None:
+            self.setWindowTitle("Similar Faces")
+            self.resize(780, 560)
+            self.setMinimumSize(460, 340)
 
         self._build_ui()
+        get_theme_manager().theme_changed.connect(self._on_theme_changed)
+        self.refresh()
 
     def _build_ui(self) -> None:
-        """Build the panel layout and run the similarity search."""
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 18, 24, 20)
+        root.setSpacing(14)
 
-        # Open database and load the query face and comparison embeddings
-        with Database(self._data_folder / "library.db") as db:
-            query_face = db.get_face_by_id(self._query_face_id)
-            if query_face is None or query_face["embedding"] is None:
-                layout.addWidget(QLabel("❌ Face not found or has no embedding."))
-                return
-            all_faces = db.get_all_embeddings()
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(10)
 
-        # --- Query face header ---
-        header = QHBoxLayout()
+        title = QLabel("Similar")
+        title.setProperty("role", "pageTitle")
+        hdr.addWidget(title)
 
-        query_thumb = QLabel()
-        query_thumb.setFixedSize(112, 112)
-        if query_face["thumb_path"]:
-            pixmap = QPixmap(query_face["thumb_path"])
-            if not pixmap.isNull():
-                query_thumb.setPixmap(pixmap.scaled(
-                    112, 112,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                ))
-        query_thumb.setStyleSheet(
-            "border: 3px solid #4CAF50; border-radius: 4px;"
+        self._subtitle = QLabel("Visual matches across your scanned faces")
+        self._subtitle.setProperty("role", "caption")
+        hdr.addWidget(self._subtitle, alignment=Qt.AlignmentFlag.AlignBottom)
+        hdr.addStretch(1)
+        root.addLayout(hdr)
+
+        self._empty = EmptyStateWidget(
+            "Need at least two recognized faces to compare. Scan a photo folder from Home first.",
+            "Go to Home" if self._mw is not None else None,
         )
-        header.addWidget(query_thumb)
+        if self._mw is not None:
+            self._empty.action_triggered.connect(lambda: self._mw.navigate_to("home"))
+        root.addWidget(self._empty, stretch=1)
 
-        info = QVBoxLayout()
-        info.addWidget(QLabel(
-            "<b style='font-size: 16px;'>Query Face</b>"
-        ))
-        info.addWidget(QLabel(
-            f"Confidence: {query_face['det_score']:.0%}"
-        ))
-        info.addWidget(QLabel(
-            f"Quality: {query_face['quality']:.2f}" if query_face['quality'] else "Quality: N/A"
-        ))
-        info.addStretch()
-        header.addLayout(info)
-        header.addStretch()
-        layout.addLayout(header)
+        self._content = QWidget()
+        c_lay = QVBoxLayout(self._content)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        c_lay.setSpacing(14)
 
-        # --- Similarity results ---
-        layout.addWidget(QLabel(
-            "<b>Most Similar Faces</b> "
-            "<span style='color: gray;'>(ranked by cosine similarity)</span>"
-        ))
+        # Face picker row (shown in sidebar mode so user can choose any face)
+        self._picker_section = QWidget()
+        pk_lay = QVBoxLayout(self._picker_section)
+        pk_lay.setContentsMargins(0, 0, 0, 0)
+        pk_lay.setSpacing(8)
+        pk_hdr = QLabel("Choose a face to match")
+        pk_hdr.setProperty("role", "sectionTitle")
+        pk_lay.addWidget(pk_hdr)
 
-        # Run the search!
-        query_embedding = FaceRecognizer.bytes_to_embedding(
-            query_face["embedding"]
-        )
+        self._picker_row_w = QWidget()
+        self._picker_row = QHBoxLayout(self._picker_row_w)
+        self._picker_row.setContentsMargins(0, 0, 0, 0)
+        self._picker_row.setSpacing(8)
+        self._picker_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        pk_lay.addWidget(self._picker_row_w)
+        c_lay.addWidget(self._picker_section)
 
-        if len(all_faces) < 2:
-            layout.addWidget(QLabel("Not enough faces to compare."))
+        # Query summary row
+        q_row = QHBoxLayout()
+        q_row.setContentsMargins(0, 0, 0, 0)
+        q_row.setSpacing(12)
+        self._query_avatar = AvatarLabel(56)
+        q_row.addWidget(self._query_avatar)
+
+        q_info = QVBoxLayout()
+        q_info.setSpacing(2)
+        self._query_name = QLabel("")
+        self._query_name.setProperty("role", "sectionTitle")
+        q_info.addWidget(self._query_name)
+        self._query_meta = QLabel("")
+        self._query_meta.setProperty("role", "caption")
+        q_info.addWidget(self._query_meta)
+        q_row.addLayout(q_info, stretch=1)
+
+        self._open_query_btn = QPushButton("Open photo")
+        self._open_query_btn.setProperty("variant", "link")
+        self._open_query_btn.setProperty("edge", "right")
+        self._open_query_btn.clicked.connect(self._open_query_photo)
+        q_row.addWidget(self._open_query_btn)
+        c_lay.addLayout(q_row)
+
+        div = QFrame()
+        div.setObjectName("SectionDivider")
+        div.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        div.setFrameShape(QFrame.Shape.NoFrame)
+        div.setFixedHeight(1)
+        c_lay.addWidget(div)
+
+        res_hdr = QLabel("Closest matches")
+        res_hdr.setProperty("role", "sectionTitle")
+        c_lay.addWidget(res_hdr)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._grid_container = QWidget()
+        self._grid = QGridLayout(self._grid_container)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(12)
+        self._grid.setVerticalSpacing(14)
+        self._grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self._scroll.setWidget(self._grid_container)
+        c_lay.addWidget(self._scroll, stretch=1)
+
+        root.addWidget(self._content, stretch=1)
+
+    def on_folder_changed(self) -> None:
+        self._data_folder = self._mw.data_folder if self._mw else None
+        self._query_face_id = None
+        self.refresh()
+
+    def on_hide(self) -> None:
+        self._clear_results()
+        self._clear_picker()
+
+    def refresh(self) -> None:
+        if self._mw is not None:
+            self._data_folder = self._mw.data_folder
+        self._clear_results()
+        self._clear_picker()
+
+        if self._data_folder is None or not (self._data_folder / "library.db").is_file():
+            self._empty.setVisible(True)
+            self._content.setVisible(False)
             return
 
-        # Build the embedding matrix and compute similarities
-        results = self._find_similar(query_embedding, all_faces)
+        try:
+            with Database(self._data_folder / "library.db") as db:
+                all_faces = db.get_all_embeddings()
+                if len(all_faces) < 2:
+                    self._empty.setVisible(True)
+                    self._content.setVisible(False)
+                    return
 
-        # --- Results grid (in a scroll area) ---
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
+                persons_by_id = {p["id"]: p for p in db.get_all_persons()}
 
-        grid_container = QWidget()
-        grid = QGridLayout(grid_container)
-        grid.setSpacing(10)
+                if self._query_face_id is None:
+                    # Pick highest-quality face from a visible person (or first embedded face)
+                    best = max(all_faces, key=lambda f: f["quality"] or 0.0)
+                    self._query_face_id = best["id"]
 
-        cols = 5  # 5 faces per row
-        for i, (face_id, similarity, thumb_path, img_id) in enumerate(results):
-            cell = self._make_face_cell(face_id, similarity, thumb_path)
-            row = i // cols
-            col = i % cols
-            grid.addWidget(cell, row, col)
+                query_face = db.get_face_by_id(self._query_face_id)
+                if query_face is None or query_face["embedding"] is None:
+                    self._empty.setVisible(True)
+                    self._content.setVisible(False)
+                    return
 
-        scroll.setWidget(grid_container)
-        layout.addWidget(scroll, stretch=1)
+                # Populate face picker strip in sidebar mode
+                if self._mw is not None:
+                    self._picker_section.setVisible(True)
+                    candidates: List[Any] = []
+                    seen_p = set()
+                    for p in persons_by_id.values():
+                        if p["cover_face_id"]:
+                            cf = db.get_face_by_id(p["cover_face_id"])
+                            if cf and cf["embedding"] is not None:
+                                candidates.append((cf, p["display_name"] if p["name_is_user_set"] else "Unnamed"))
+                                seen_p.add(cf["id"])
+                        if len(candidates) >= 12:
+                            break
+                    for f in all_faces:
+                        if len(candidates) >= 12:
+                            break
+                        if f["id"] not in seen_p:
+                            candidates.append((f, f"Face #{f['id']}"))
+                    if query_face["id"] not in {c[0]["id"] for c in candidates}:
+                        candidates.insert(0, (query_face, "Selected"))
+                    for cf, lbl in candidates[:10]:
+                        chip = _FacePickerChip(
+                            cf["id"], lbl, cf["thumb_path"], selected=(cf["id"] == self._query_face_id)
+                        )
+                        chip.clicked.connect(self._select_query_face)
+                        self._picker_chips.append(chip)
+                        self._picker_row.addWidget(chip)
+                else:
+                    self._picker_section.setVisible(False)
 
-    def _find_similar(
-        self,
-        query_emb: np.ndarray,
-        all_faces: list,
-    ) -> list:
-        """
-        Find the top-K most similar faces to the query.
+                # Query summary
+                q_person = persons_by_id.get(query_face["person_id"])
+                q_name = (
+                    q_person["display_name"]
+                    if q_person and q_person["name_is_user_set"]
+                    else ("Unnamed person" if q_person else "Unassigned face")
+                )
+                self._query_avatar.set_person(query_face["thumb_path"], q_name)
+                self._query_name.setText(q_name)
+                self._query_image_id = query_face["image_id"]
+                self._query_meta.setText(
+                    f"Detection confidence {query_face['det_score']:.0%}"
+                )
 
-        HOW THIS WORKS:
-        1. Stack all embeddings into a (N, 128) matrix
-        2. Compute similarities = matrix @ query  → (N,) vector
-        3. Sort descending, take top K (excluding the query itself)
+                # Run vectorized similarity search
+                query_emb = FaceRecognizer.bytes_to_embedding(query_face["embedding"])
+                results = self._find_similar(query_emb, all_faces)
 
-        The matrix multiplication is the key insight:
-          [face_1_emb]       [query]      [sim_1]
-          [face_2_emb]   @   [  .  ]  =   [sim_2]
-          [face_3_emb]       [  .  ]      [sim_3]
-          [   ...     ]                    [ ... ]
+                # Map face -> person label
+                face_person_map = {}
+                for row in db._conn.execute(
+                    "SELECT id, person_id FROM faces WHERE det_score > 0"
+                ).fetchall():
+                    pid = row["person_id"]
+                    p = persons_by_id.get(pid)
+                    if p:
+                        face_person_map[row["id"]] = (
+                            p["display_name"] if p["name_is_user_set"] else "Unnamed"
+                        )
+                    else:
+                        face_person_map[row["id"]] = "Unassigned"
 
-        One operation, all similarities computed at once!
-        """
-        # Build arrays
-        face_ids = []
-        image_ids = []
-        thumb_paths = []
-        embeddings = []
+            self._empty.setVisible(False)
+            self._content.setVisible(True)
 
-        for face_row in all_faces:
-            fid = face_row["id"]
-            if fid == self._query_face_id:
-                continue  # Skip the query face itself
+            for fid, sim, thumb, img_id in results:
+                tile = _SimilarResultTile(
+                    img_id, sim, thumb, face_person_map.get(fid, "Unassigned")
+                )
+                tile.clicked.connect(self._open_image_by_id)
+                self._result_tiles.append(tile)
+            self._relayout_results(force=True)
+        except Exception:
+            log.exception("Failed loading Similar faces")
+            self._empty.setVisible(True)
+            self._content.setVisible(False)
 
-            emb_blob = face_row["embedding"]
-            if emb_blob is None:
+    def _select_query_face(self, face_id: int) -> None:
+        self._query_face_id = face_id
+        self.refresh()
+
+    def _open_query_photo(self) -> None:
+        if hasattr(self, "_query_image_id"):
+            self._open_image_by_id(self._query_image_id)
+
+    def _open_image_by_id(self, image_id: int) -> None:
+        if self._data_folder is None:
+            return
+        with Database(self._data_folder / "library.db") as db:
+            img = db.get_image_by_id(image_id)
+            if not img:
+                return
+            faces = db.get_faces_for_image(image_id)
+        if self._mw:
+            self._mw._open_photo_viewer(img)
+        else:
+            from autosorter.app.photo_viewer import PhotoViewer
+
+            v = PhotoViewer(img["path"], faces, data_folder=self._data_folder)
+            v.show()
+            self._viewers.append(v)
+
+    def _find_similar(self, query_emb: np.ndarray, all_faces: list) -> list:
+        face_ids, image_ids, thumb_paths, embeddings = [], [], [], []
+        for f in all_faces:
+            if f["id"] == self._query_face_id or f["embedding"] is None:
                 continue
-
-            emb = FaceRecognizer.bytes_to_embedding(emb_blob)
-            face_ids.append(fid)
-            image_ids.append(face_row["image_id"])
-            thumb_paths.append(face_row["thumb_path"])
-            embeddings.append(emb)
-
+            face_ids.append(f["id"])
+            image_ids.append(f["image_id"])
+            thumb_paths.append(f["thumb_path"])
+            embeddings.append(FaceRecognizer.bytes_to_embedding(f["embedding"]))
         if not embeddings:
             return []
+        mat = np.stack(embeddings)
+        sims = mat @ query_emb
+        order = np.argsort(sims)[::-1][:TOP_K]
+        return [
+            (face_ids[i], float(sims[i]), thumb_paths[i], image_ids[i])
+            for i in order
+        ]
 
-        # Stack into a (N, 128) matrix
-        emb_matrix = np.stack(embeddings)
+    def _relayout_results(self, force: bool = False) -> None:
+        if not self._result_tiles:
+            return
+        avail = max(240, self._scroll.viewport().width())
+        cols = max(2, (avail + 12) // (_RESULT_CELL_W + 12))
+        if len(self._result_tiles) > cols and len(self._result_tiles) % cols == 1 and cols > 2:
+            cols -= 1
+        if cols == self._last_cols and not force:
+            return
+        self._last_cols = cols
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for i, tile in enumerate(self._result_tiles):
+            self._grid.addWidget(tile, i // cols, i % cols)
 
-        # Compute all similarities at once: (N, 128) @ (128,) → (N,)
-        similarities = emb_matrix @ query_emb
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._relayout_results()
 
-        # Sort by similarity (highest first)
-        sorted_indices = np.argsort(similarities)[::-1]
+    def _clear_results(self) -> None:
+        self._result_tiles.clear()
+        self._last_cols = 0
+        while self._grid.count():
+            item = self._grid.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
-        # Take top K
-        results = []
-        for idx in sorted_indices[:TOP_K]:
-            results.append((
-                face_ids[idx],
-                float(similarities[idx]),
-                thumb_paths[idx],
-                image_ids[idx],
-            ))
+    def _clear_picker(self) -> None:
+        self._picker_chips.clear()
+        while self._picker_row.count():
+            item = self._picker_row.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
-        return results
-
-    def _make_face_cell(
-        self,
-        face_id: int,
-        similarity: float,
-        thumb_path: str,
-    ) -> QWidget:
-        """Create a single face cell with thumbnail and score."""
-        cell = QWidget()
-        cell_layout = QVBoxLayout(cell)
-        cell_layout.setContentsMargins(4, 4, 4, 4)
-        cell_layout.setSpacing(4)
-
-        # Face thumbnail
-        thumb_label = QLabel()
-        thumb_label.setFixedSize(100, 100)
-        thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        if thumb_path:
-            pixmap = QPixmap(thumb_path)
-            if not pixmap.isNull():
-                thumb_label.setPixmap(pixmap.scaled(
-                    96, 96,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                ))
-
-        # Color-code the border based on similarity
-        if similarity >= THRESHOLD_HIGH:
-            border_color = "#4CAF50"   # green — likely same person
-        elif similarity >= THRESHOLD_MEDIUM:
-            border_color = "#FFC107"   # yellow — uncertain
-        else:
-            border_color = "#F44336"   # red — different person
-
-        thumb_label.setStyleSheet(
-            f"border: 3px solid {border_color}; border-radius: 4px;"
-        )
-        cell_layout.addWidget(thumb_label, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        # Similarity score label
-        score_label = QLabel(f"{similarity:.2f}")
-        score_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        score_label.setStyleSheet(
-            f"font-weight: bold; font-size: 14px; color: {border_color};"
-        )
-        cell_layout.addWidget(score_label)
-
-        # Face ID (small, gray)
-        id_label = QLabel(f"#{face_id}")
-        id_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        id_label.setStyleSheet("color: gray; font-size: 11px;")
-        cell_layout.addWidget(id_label)
-
-        return cell
+    def _on_theme_changed(self, _t: ThemeTokens) -> None:
+        for chip in self._picker_chips:
+            chip.set_selected(chip._face_id == self._query_face_id)

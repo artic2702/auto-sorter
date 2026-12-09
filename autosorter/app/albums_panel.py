@@ -1,520 +1,210 @@
 """
-Albums panel — virtual smart albums + export UI.
-
-=== WHAT IS THIS FILE? (M7) ===
-Displays virtual smart albums as clickable cards:
-  👥 Group Photos   — images with 2+ different people
-  ❓ Unknown Faces  — faces not assigned to any person
-  📄 Text & Docs    — screenshots, receipts, text images
-
-Each album card shows an icon, title, and item count. Clicking opens
-an AlbumDetailView with a scrollable grid of photos/faces.
-
-Also provides the "📤 Export Library" button that launches the export
-engine to copy photos into organized person folders.
-
-=== UI LAYOUT ===
-┌─────────────────────────────────────────────────────┐
-│  📁 Albums                           [📤 Export]    │
-│  ┌──────────┐  ┌──────────┐  ┌──────────┐          │
-│  │ 👥       │  │ ❓       │  │ 📄       │          │
-│  │ Group    │  │ Unknown  │  │ Text &   │          │
-│  │ Photos   │  │ Faces    │  │ Documents│          │
-│  │  42 imgs │  │  15 faces│  │  8 imgs  │          │
-│  └──────────┘  └──────────┘  └──────────┘          │
-└─────────────────────────────────────────────────────┘
+Albums page — Smart albums (Group Photos, Unassigned Faces, Text & Documents)
++ user-created custom albums, with an inline virtualized Album Detail view.
 """
 
-from pathlib import Path
-from typing import Optional
+from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QPixmap
+import logging
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QMenu,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 
+from autosorter.app.icons import get_icon, get_icon_pixmap
+from autosorter.app.photo_grid import GRID_THUMB_SIZE, PhotoGridModel, PhotoGridView
+from autosorter.app.theme import ThemeTokens, get_theme_manager
+from autosorter.app.widgets import ElidedLabel, EmptyStateWidget
 from autosorter.core.db import Database
-from autosorter.core.export_worker import ExportWorker
+
+if TYPE_CHECKING:
+    from autosorter.app.main_window import MainWindow
+
+log = logging.getLogger(__name__)
+
+_ALBUM_TILE_W = 176
+_ALBUM_THUMB_W = 160
+_ALBUM_THUMB_H = 120
 
 
-# ══════════════════════════════════════════════════════════════════════
-# ALBUM CARD WIDGET
-# ══════════════════════════════════════════════════════════════════════
-# Each virtual album is displayed as a clickable card with an icon,
-# title, and item count. Clicking opens the album detail view.
-
-# Size of album card widgets (pixels)
-ALBUM_CARD_WIDTH = 140
-ALBUM_CARD_HEIGHT = 100
-
-
-class AlbumCard(QWidget):
-    """
-    A clickable card representing a virtual smart album.
-
-    Displays an emoji icon, album title, and item count. On click,
-    emits the 'clicked' signal so the parent panel can open the
-    detail view for this album type.
-    """
-
-    # Signal emitted when the card is clicked, carrying the album type string
-    clicked = Signal(str)
-
-    def __init__(
-        self,
-        album_type: str,
-        icon: str,
-        title: str,
-        count: int,
-        parent=None,
-    ):
-        super().__init__(parent)
-        # Store the album type identifier (e.g., "group", "unknown", "docs")
-        self._album_type = album_type
-
-        # Fixed size for consistent grid layout
-        self.setFixedSize(ALBUM_CARD_WIDTH, ALBUM_CARD_HEIGHT)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        # Apply card styling — rounded corners, subtle border, hover effect
-        self.setStyleSheet("""
-            QWidget {
-                background: #f8f8f8;
-                border: 1px solid #ddd;
-                border-radius: 8px;
-            }
-            QWidget:hover {
-                background: #e8f0fe;
-                border-color: #4285f4;
-            }
-        """)
-
-        # Build the card layout: icon on top, title below, count at bottom
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(2)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        # Large emoji icon
-        icon_label = QLabel(icon)
-        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_label.setStyleSheet("font-size: 28px; border: none; background: transparent;")
-        layout.addWidget(icon_label)
-
-        # Album title
-        title_label = QLabel(title)
-        title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title_label.setStyleSheet(
-            "font-size: 12px; font-weight: bold; color: #333; "
-            "border: none; background: transparent;"
-        )
-        layout.addWidget(title_label)
-
-        # Item count
-        count_text = f"{count} {'items' if count != 1 else 'item'}"
-        self._count_label = QLabel(count_text)
-        self._count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._count_label.setStyleSheet(
-            "font-size: 11px; color: #888; border: none; background: transparent;"
-        )
-        layout.addWidget(self._count_label)
-
-    def mousePressEvent(self, event):
-        """Handle mouse click — emit the clicked signal with album type."""
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self._album_type)
-
-
-# ══════════════════════════════════════════════════════════════════════
-# ALBUM DETAIL VIEW
-# ══════════════════════════════════════════════════════════════════════
-# Opens as a dialog showing a scrollable grid of thumbnails for the
-# selected album. Supports click-to-open in PhotoViewer.
-
-# Size of thumbnails in the album detail grid
-DETAIL_THUMB_SIZE = 120
-
-
-class AlbumDetailView(QDialog):
-    """
-    A scrollable grid view showing all photos/faces in a virtual album.
-
-    Displays thumbnails in a responsive grid layout. Clicking a thumbnail
-    opens the full photo in the Photo Viewer (via the parent main window).
-    """
-
-    def __init__(
-        self,
-        title: str,
-        items: list,
-        data_folder: Path,
-        is_face_album: bool = False,
-        parent=None,
-    ):
-        """
-        Args:
-            title:          Window title (e.g., "👥 Group Photos").
-            items:          List of image rows (or face rows for unknown album).
-            data_folder:    Path to the .autosorter data folder.
-            is_face_album:  If True, items are face rows; show face thumbs.
-                            If False, items are image rows; show image thumbs.
-            parent:         Parent widget.
-        """
-        super().__init__(parent)
-        self.setWindowTitle(title)
-        self.resize(720, 520)
-        self.setMinimumSize(400, 300)
-
-        self._data_folder = data_folder
-        self._items = items
-        self._is_face_album = is_face_album
-        self._current_cols = -1
-        self._viewers: list = []
-
-        self._build_ui()
-
-    def _build_ui(self) -> None:
-        """Build the album detail view UI."""
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-
-        # Header with album title and item count
-        header = QLabel(f"{self.windowTitle()}  —  {len(self._items)} items")
-        header.setStyleSheet("font-size: 15px; font-weight: bold;")
-        layout.addWidget(header)
-
-        # Helper hint
-        hint = QLabel("<span style='color: #888; font-size: 11px;'>💡 Click any photo to view in full resolution</span>")
-        layout.addWidget(hint)
-
-        # Scrollable grid of thumbnails
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        self._grid_container = QWidget()
-        self._grid_layout = QGridLayout(self._grid_container)
-        self._grid_layout.setSpacing(8)
-        self._grid_layout.setContentsMargins(4, 4, 4, 4)
-        scroll.setWidget(self._grid_container)
-        layout.addWidget(scroll, stretch=1)
-
-        # Populate initial grid
-        self._populate_grid()
-
-    def _populate_grid(self) -> None:
-        """
-        Fill the grid with clickable thumbnail widgets.
-
-        Avoids ghost/overlapping widget artifacts by:
-        1. Checking if column count actually changed before rebuilding.
-        2. Hiding and unparenting previous widgets immediately before deleteLater.
-        """
-        # Calculate columns based on dialog width
-        cols = max(1, (self.width() - 50) // (DETAIL_THUMB_SIZE + 8))
-
-        # Only rebuild if column count changed or grid is empty
-        if cols == self._current_cols and self._grid_layout.count() > 0:
-            return
-        self._current_cols = cols
-
-        # Immediately hide and unparent previous widgets to prevent visual ghosts
-        while self._grid_layout.count():
-            item = self._grid_layout.takeAt(0)
-            w = item.widget()
-            if w:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-
-        for i, item in enumerate(self._items):
-            row = i // cols
-            col = i % cols
-
-            # Create a clickable thumbnail label
-            thumb_label = QLabel()
-            thumb_label.setFixedSize(DETAIL_THUMB_SIZE, DETAIL_THUMB_SIZE)
-            thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            thumb_label.setCursor(Qt.CursorShape.PointingHandCursor)
-            thumb_label.setStyleSheet(
-                "border: 1px solid #ccc; border-radius: 6px; background: #111;"
-            )
-
-            # Load the appropriate thumbnail
-            if self._is_face_album:
-                thumb_path = item["thumb_path"] if item["thumb_path"] else None
-            else:
-                thumb_path = item["thumb_path"] if item["thumb_path"] else None
-
-            if thumb_path:
-                pixmap = QPixmap(thumb_path)
-                if not pixmap.isNull():
-                    scaled = pixmap.scaled(
-                        DETAIL_THUMB_SIZE - 4, DETAIL_THUMB_SIZE - 4,
-                        Qt.AspectRatioMode.KeepAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                    thumb_label.setPixmap(scaled)
-                else:
-                    thumb_label.setText("❌")
-            else:
-                thumb_label.setText("❌")
-
-            # Click thumbnail to open full photo in PhotoViewer
-            # sqlite3.Row doesn't have .get() — convert to dict first
-            item_dict = dict(item)
-            image_path = item_dict.get("path") if not self._is_face_album else item_dict.get("image_path")
-            image_id = item_dict.get("id") if not self._is_face_album else item_dict.get("image_id")
-            if image_path and image_id:
-                thumb_label.mousePressEvent = lambda ev, ip=image_path, iid=image_id: (
-                    self._open_photo_viewer(ip, iid) if ev.button() == Qt.MouseButton.LeftButton else None
-                )
-
-            self._grid_layout.addWidget(thumb_label, row, col)
-
-    def _open_photo_viewer(self, image_path: str, image_id: int) -> None:
-        """Open the full photo in PhotoViewer when clicked."""
-        try:
-            db_path = self._data_folder / "library.db"
-            with Database(db_path) as db:
-                faces = db.get_faces_for_image(image_id)
-
-            from autosorter.app.photo_viewer import PhotoViewer
-            viewer = PhotoViewer(image_path, faces, data_folder=self._data_folder)
-            viewer.show()
-            self._viewers.append(viewer)
-        except Exception:
-            pass
-
-    def resizeEvent(self, event):
-        """Reflow the grid when the dialog is resized."""
-        super().resizeEvent(event)
-        self._populate_grid()
-
-
-# ══════════════════════════════════════════════════════════════════════
-# EXPORT OPTIONS DIALOG
-# ══════════════════════════════════════════════════════════════════════
+# ======================================================================
+# ExportOptionsDialog (kept compatible, calm theme)
+# ======================================================================
 
 class ExportOptionsDialog(QDialog):
-    """
-    Dialog for configuring export options before starting.
+    """Dialog for configuring selective export options."""
 
-    Lets the user choose:
-    1. Which people to export:
-       - 'All people' (default): exports everyone found in the library
-       - 'Selected people only': checkable list of specific people to export
-    2. Which smart albums to include (Group Photos, Unknown, Docs)
-    3. Destination folder on disk
-    """
-
-    def __init__(self, data_folder: Optional[Path] = None, parent=None):
+    def __init__(self, data_folder: Optional[Path] = None, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("📤 Export Library")
-        self.setMinimumWidth(460)
-
+        self.setWindowTitle("Export Library")
+        self.setMinimumWidth(440)
         self._data_folder = data_folder
         self._persons: list = []
+        self.export_path: Optional[Path] = None
 
         layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
 
-        # User-facing explanation
         desc = QLabel(
-            "Export your photo library into organized person folders.\n"
-            "Source photos are NEVER modified — only copies are created."
+            "Copy photos into organized folders. Original photos are never modified."
         )
+        desc.setProperty("role", "secondary")
         desc.setWordWrap(True)
-        desc.setStyleSheet("font-size: 13px; color: #555;")
         layout.addWidget(desc)
 
-        # ── Section 1: People selection (All vs Specific People) ──
-        people_header = QLabel("<b>People to Export:</b>")
-        people_header.setStyleSheet("font-size: 13px; color: #222; margin-top: 4px;")
-        layout.addWidget(people_header)
+        hdr1 = QLabel("People")
+        hdr1.setProperty("role", "sectionTitle")
+        layout.addWidget(hdr1)
 
-        # Radio button choices
-        self._rb_all_people = QRadioButton("Export all people")
+        self._rb_all_people = QRadioButton("All people")
         self._rb_all_people.setChecked(True)
-        self._rb_selected_people = QRadioButton("Export selected people only")
-
-        self._people_btn_group = QButtonGroup(self)
-        self._people_btn_group.addButton(self._rb_all_people)
-        self._people_btn_group.addButton(self._rb_selected_people)
-
+        self._rb_selected_people = QRadioButton("Selected people only")
+        grp = QButtonGroup(self)
+        grp.addButton(self._rb_all_people)
+        grp.addButton(self._rb_selected_people)
         layout.addWidget(self._rb_all_people)
         layout.addWidget(self._rb_selected_people)
 
-        # Container for the checkable person list (shown only when "Selected" radio is active)
         self._people_list_container = QWidget()
         list_layout = QVBoxLayout(self._people_list_container)
-        list_layout.setContentsMargins(18, 2, 0, 4)
-        list_layout.setSpacing(4)
+        list_layout.setContentsMargins(20, 2, 0, 4)
+        list_layout.setSpacing(6)
 
-        # Quick action buttons: Select All / Deselect All
         sel_row = QHBoxLayout()
-        select_all_btn = QPushButton("Select All")
-        select_all_btn.setFixedHeight(24)
-        select_all_btn.setStyleSheet("font-size: 11px; padding: 2px 8px;")
-        select_all_btn.clicked.connect(self._select_all_people)
-        sel_row.addWidget(select_all_btn)
-
-        deselect_all_btn = QPushButton("Deselect All")
-        deselect_all_btn.setFixedHeight(24)
-        deselect_all_btn.setStyleSheet("font-size: 11px; padding: 2px 8px;")
-        deselect_all_btn.clicked.connect(self._deselect_all_people)
-        sel_row.addWidget(deselect_all_btn)
-        sel_row.addStretch()
+        sel_all = QPushButton("Select all")
+        sel_all.setProperty("variant", "link")
+        sel_all.clicked.connect(self._select_all_people)
+        sel_row.addWidget(sel_all)
+        desel_all = QPushButton("Deselect all")
+        desel_all.setProperty("variant", "link")
+        desel_all.clicked.connect(self._deselect_all_people)
+        sel_row.addWidget(desel_all)
+        sel_row.addStretch(1)
         list_layout.addLayout(sel_row)
 
-        # Scrollable list with checkboxes for each person
         self._people_list = QListWidget()
         self._people_list.setMaximumHeight(140)
         self._people_list.itemChanged.connect(lambda _: self._update_ok_button())
         list_layout.addWidget(self._people_list)
         layout.addWidget(self._people_list_container)
-
-        # Hidden by default because "All people" is pre-selected
         self._people_list_container.setVisible(False)
 
-        # Connect radio toggles to show/hide the person checklist
-        self._rb_all_people.toggled.connect(self._on_people_toggle)
         self._rb_selected_people.toggled.connect(self._on_people_toggle)
-
-        # Load persons from database into the checklist
         self._load_persons()
 
-        # ── Section 2: Smart Albums Checkboxes ──
-        albums_header = QLabel("<b>Smart Albums to Include:</b>")
-        albums_header.setStyleSheet("font-size: 13px; color: #222; margin-top: 4px;")
-        layout.addWidget(albums_header)
+        hdr2 = QLabel("Smart albums")
+        hdr2.setProperty("role", "sectionTitle")
+        layout.addWidget(hdr2)
 
-        self.cb_group = QCheckBox("Include Group Photos folder")
+        self.cb_group = QCheckBox("Group Photos")
         self.cb_group.setChecked(True)
         layout.addWidget(self.cb_group)
 
-        self.cb_unknown = QCheckBox("Include Unknown faces folder")
+        self.cb_unknown = QCheckBox("Unassigned Faces")
         self.cb_unknown.setChecked(False)
         layout.addWidget(self.cb_unknown)
 
-        self.cb_docs = QCheckBox("Include Text & Documents folder")
+        self.cb_docs = QCheckBox("Text & Documents")
         self.cb_docs.setChecked(True)
         layout.addWidget(self.cb_docs)
 
-        # ── Section 3: Destination Folder Selection ──
         dest_row = QHBoxLayout()
-        dest_row.addWidget(QLabel("Export to:"))
-        self._dest_label = QLabel("(not selected)")
-        self._dest_label.setStyleSheet("color: gray;")
+        dest_row.addWidget(QLabel("Destination:"))
+        self._dest_label = ElidedLabel("(not selected)", Qt.TextElideMode.ElideMiddle)
+        self._dest_label.setProperty("role", "caption")
         dest_row.addWidget(self._dest_label, stretch=1)
-        browse_btn = QPushButton("Browse…")
-        browse_btn.setFixedWidth(90)
+        browse_btn = QPushButton("Browse")
         browse_btn.clicked.connect(self._pick_dest)
         dest_row.addWidget(browse_btn)
         layout.addLayout(dest_row)
 
-        # ── Action Buttons: OK (Export) / Cancel ──
         btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        self._ok_btn = QPushButton("📤 Export")
-        self._ok_btn.setEnabled(False)
-        self._ok_btn.clicked.connect(self._on_ok_clicked)
-        btn_row.addWidget(self._ok_btn)
+        btn_row.addStretch(1)
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
+
+        self._ok_btn = QPushButton("Export")
+        self._ok_btn.setProperty("variant", "primary")
+        self._ok_btn.setEnabled(False)
+        self._ok_btn.clicked.connect(self._on_ok_clicked)
+        btn_row.addWidget(self._ok_btn)
         layout.addLayout(btn_row)
 
-        # Selected destination folder
-        self.export_path: Optional[Path] = None
-
     def _load_persons(self) -> None:
-        """Load all visible persons from SQLite and populate the checklist."""
         if self._data_folder is None:
             return
-
         db_path = self._data_folder / "library.db"
         if not db_path.is_file():
             return
-
         try:
             with Database(db_path) as db:
                 self._persons = db.get_all_persons()
         except Exception:
             return
-
-        # Update radio label with the total count of persons discovered
-        self._rb_all_people.setText(f"Export all people ({len(self._persons)} people)")
-
-        # Fill the checklist with person display names and photo counts
+        self._rb_all_people.setText(f"All people ({len(self._persons)})")
         self._people_list.clear()
         for p in self._persons:
-            count = p["face_count"]
-            item = QListWidgetItem(f"{p['display_name']} ({count} {'photos' if count != 1 else 'photo'})")
-            # Store the person database ID in custom user role
+            cnt = p["face_count"]
+            item = QListWidgetItem(f"{p['display_name']} ({cnt})")
             item.setData(Qt.ItemDataRole.UserRole, p["id"])
             item.setCheckState(Qt.CheckState.Checked)
             self._people_list.addItem(item)
 
     def _on_people_toggle(self) -> None:
-        """Show checklist when 'Selected only' is active; hide when 'All' is active."""
-        is_selected = self._rb_selected_people.isChecked()
-        self._people_list_container.setVisible(is_selected)
+        self._people_list_container.setVisible(self._rb_selected_people.isChecked())
         self._update_ok_button()
 
     def _select_all_people(self) -> None:
-        """Check all people in the list."""
         for i in range(self._people_list.count()):
             self._people_list.item(i).setCheckState(Qt.CheckState.Checked)
         self._update_ok_button()
 
     def _deselect_all_people(self) -> None:
-        """Uncheck all people in the list."""
         for i in range(self._people_list.count()):
             self._people_list.item(i).setCheckState(Qt.CheckState.Unchecked)
         self._update_ok_button()
 
     def selected_person_ids(self) -> Optional[list]:
-        """
-        Return the list of selected person IDs.
-
-        Returns:
-            None: if 'Export all people' is selected (meaning export everybody).
-            list[int]: if 'Export selected only' is selected (only the checked IDs).
-        """
         if self._rb_all_people.isChecked():
             return None
-
-        # Gather IDs of all checked items
-        selected_ids = []
-        for i in range(self._people_list.count()):
-            item = self._people_list.item(i)
-            if item.checkState() == Qt.CheckState.Checked:
-                selected_ids.append(item.data(Qt.ItemDataRole.UserRole))
-        return selected_ids
+        return [
+            self._people_list.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(self._people_list.count())
+            if self._people_list.item(i).checkState() == Qt.CheckState.Checked
+        ]
 
     def _update_ok_button(self) -> None:
-        """Enable Export button only if a destination is picked and people are selected."""
         has_dest = self.export_path is not None
         if self._rb_selected_people.isChecked():
-            # In selective mode, make sure at least one person is checked
             has_people = any(
                 self._people_list.item(i).checkState() == Qt.CheckState.Checked
                 for i in range(self._people_list.count())
@@ -524,273 +214,707 @@ class ExportOptionsDialog(QDialog):
             self._ok_btn.setEnabled(has_dest)
 
     def _pick_dest(self) -> None:
-        """Open a folder picker for the export destination."""
-        folder = QFileDialog.getExistingDirectory(
-            self, "Select export destination"
-        )
+        folder = QFileDialog.getExistingDirectory(self, "Choose export destination")
         if folder:
             self.export_path = Path(folder)
             self._dest_label.setText(folder)
-            self._dest_label.setStyleSheet("")
             self._update_ok_button()
 
     def _on_ok_clicked(self) -> None:
-        """Validate selections before closing dialog."""
-        if self._rb_selected_people.isChecked():
-            chosen = self.selected_person_ids()
-            if not chosen:
-                QMessageBox.warning(self, "No People Selected", "Please check at least one person to export.")
-                return
+        if self._rb_selected_people.isChecked() and not self.selected_person_ids():
+            QMessageBox.warning(self, "No People Selected", "Select at least one person.")
+            return
         self.accept()
 
 
-# ══════════════════════════════════════════════════════════════════════
-# ALBUMS PANEL (main widget embedded in MainWindow)
-# ══════════════════════════════════════════════════════════════════════
+# ======================================================================
+# Borderless Album Tile (Smart & Custom)
+# ======================================================================
+
+class _AlbumTile(QFrame):
+    """Quiet album tile: 8 px rounded cover thumbnail, title, count, optional hover actions."""
+
+    clicked = Signal(str, str)          # (kind, key)
+    rename_requested = Signal(str, str) # (album_id, current_name)
+    delete_requested = Signal(str, str) # (album_id, current_name)
+
+    def __init__(
+        self,
+        kind: str,
+        key: str,
+        title: str,
+        count: int,
+        cover_path: Optional[str],
+        fallback_icon: str = "albums",
+        editable: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._kind = kind
+        self._key = key
+        self._title = title
+        self._cover_path = cover_path
+        self._fallback_icon = fallback_icon
+        self._editable = editable
+
+        self.setProperty("interactive", "subtle")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setFixedWidth(_ALBUM_TILE_W)
+        if editable:
+            self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.customContextMenuRequested.connect(self._show_menu)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 4, 8, 8)
+        layout.setSpacing(6)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+
+        # Cover thumbnail container (fixed size, 8 px rounded)
+        self._cover_lbl = QLabel()
+        self._cover_lbl.setFixedSize(_ALBUM_THUMB_W, _ALBUM_THUMB_H)
+        self._cover_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._cover_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self._cover_lbl)
+
+        # Title row + optional hover rename/delete buttons
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(2)
+
+        self._title_lbl = ElidedLabel(title, Qt.TextElideMode.ElideRight)
+        self._title_lbl.setStyleSheet("font-size: 13px; font-weight: 500;")
+        self._title_lbl.setToolTip(title)
+        title_row.addWidget(self._title_lbl, stretch=1)
+
+        self._action_btns: List[QPushButton] = []
+        if editable:
+            self._rename_btn = QPushButton()
+            self._rename_btn.setProperty("variant", "icon")
+            self._rename_btn.setFixedSize(22, 22)
+            self._rename_btn.setToolTip("Rename album")
+            self._rename_btn.clicked.connect(
+                lambda: self.rename_requested.emit(self._key, self._title)
+            )
+            title_row.addWidget(self._rename_btn)
+
+            self._del_btn = QPushButton()
+            self._del_btn.setProperty("variant", "icon")
+            self._del_btn.setFixedSize(22, 22)
+            self._del_btn.setToolTip("Delete album")
+            self._del_btn.clicked.connect(
+                lambda: self.delete_requested.emit(self._key, self._title)
+            )
+            title_row.addWidget(self._del_btn)
+            self._action_btns = [self._rename_btn, self._del_btn]
+            for b in self._action_btns:
+                b.setVisible(False)
+
+        layout.addLayout(title_row)
+
+        noun = "face" if key == "unknown" else "photo"
+        self._count_lbl = QLabel(f"{count:,} {noun}{'' if count == 1 else 's'}")
+        self._count_lbl.setProperty("role", "caption")
+        self._count_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self._count_lbl)
+
+        get_theme_manager().theme_changed.connect(self._on_theme_changed)
+        self._on_theme_changed(get_theme_manager().tokens)
+
+    def _on_theme_changed(self, t: ThemeTokens) -> None:
+        self._load_cover(t)
+        if self._editable:
+            self._rename_btn.setIcon(get_icon("edit", 13, t.text_secondary))
+            self._del_btn.setIcon(get_icon("trash", 13, t.text_secondary))
+
+    def _load_cover(self, t: ThemeTokens) -> None:
+        if self._cover_path and Path(self._cover_path).is_file():
+            key = f"album_cover:{_ALBUM_THUMB_W}x{_ALBUM_THUMB_H}:{self._cover_path}"
+            pm = QPixmapCache.find(key)
+            if pm is None or pm.isNull():
+                raw = QPixmap(self._cover_path)
+                if not raw.isNull():
+                    scaled = raw.scaled(
+                        _ALBUM_THUMB_W,
+                        _ALBUM_THUMB_H,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    cx = max(0, (scaled.width() - _ALBUM_THUMB_W) // 2)
+                    cy = max(0, (scaled.height() - _ALBUM_THUMB_H) // 2)
+                    cropped = scaled.copy(cx, cy, _ALBUM_THUMB_W, _ALBUM_THUMB_H)
+                    pm = QPixmap(_ALBUM_THUMB_W, _ALBUM_THUMB_H)
+                    pm.fill(Qt.GlobalColor.transparent)
+                    p = QPainter(pm)
+                    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    path = QPainterPath()
+                    path.addRoundedRect(0, 0, _ALBUM_THUMB_W, _ALBUM_THUMB_H, 8, 8)
+                    p.setClipPath(path)
+                    p.drawPixmap(0, 0, cropped)
+                    p.end()
+                    QPixmapCache.insert(key, pm)
+            if pm is not None and not pm.isNull():
+                self._cover_lbl.setStyleSheet("background: transparent;")
+                self._cover_lbl.setPixmap(pm)
+                return
+
+        self._cover_lbl.setStyleSheet(
+            f"background-color: {t.bg_hover}; border-radius: 8px;"
+        )
+        self._cover_lbl.setPixmap(get_icon_pixmap(self._fallback_icon, 26, t.text_secondary))
+
+    def set_hovered(self, hovered: bool) -> None:
+        self.setProperty("hovered", hovered)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        for b in self._action_btns:
+            b.setVisible(hovered)
+
+    def enterEvent(self, event) -> None:
+        for b in self._action_btns:
+            b.setVisible(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        for b in self._action_btns:
+            b.setVisible(False)
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
+            pos = event.pos()
+            if not any(b.isVisible() and b.geometry().contains(pos) for b in self._action_btns):
+                self.clicked.emit(self._kind, self._key)
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit(self._kind, self._key)
+            return
+        super().keyPressEvent(event)
+
+    def _show_menu(self, pos) -> None:
+        menu = QMenu(self)
+        open_act = menu.addAction("Open album")
+        rename_act = menu.addAction("Rename")
+        del_act = menu.addAction("Delete album")
+        act = menu.exec(self.mapToGlobal(pos))
+        if act == open_act:
+            self.clicked.emit(self._kind, self._key)
+        elif act == rename_act:
+            self.rename_requested.emit(self._key, self._title)
+        elif act == del_act:
+            self.delete_requested.emit(self._key, self._title)
+
+
+# ======================================================================
+# Unknown Faces Virtualized Grid (for Unassigned Faces smart album)
+# ======================================================================
+
+class _UnknownFacesModel(QAbstractListModel):
+    def __init__(self, rows: List[Any]) -> None:
+        super().__init__()
+        self._rows = rows
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self._rows)
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+        if role == Qt.ItemDataRole.UserRole:
+            return self._rows[index.row()]
+        return None
+
+
+class _UnknownFaceDelegate(QStyledItemDelegate):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._ts = 132
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        return QSize(self._ts + 6, self._ts + 6)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = option.rect.adjusted(0, 0, -6, -6)
+        row = index.data(Qt.ItemDataRole.UserRole)
+        thumb = row["thumb_path"] if row is not None else None
+        t = get_theme_manager().tokens
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, 8, 8)
+        painter.setClipPath(path)
+
+        pm = None
+        if thumb:
+            key = f"unk_face:{rect.width()}:{thumb}"
+            pm = QPixmapCache.find(key)
+            if pm is None or pm.isNull():
+                raw = QPixmap(str(thumb))
+                if not raw.isNull():
+                    pm = raw.scaled(
+                        rect.size(),
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    QPixmapCache.insert(key, pm)
+        if pm is not None and not pm.isNull():
+            painter.drawPixmap(rect, pm)
+        else:
+            painter.fillRect(rect, QColor(t.bg_hover))
+        if option.state & QStyle.StateFlag.State_MouseOver:
+            painter.fillRect(rect, QColor(0, 0, 0, 35))
+        painter.restore()
+
+
+# ======================================================================
+# Main AlbumsPanel (Overview + Inline Detail View)
+# ======================================================================
 
 class AlbumsPanel(QWidget):
-    """
-    The albums panel shown in the main window — displays album cards
-    and the export button.
+    """Albums page showing Smart Albums, Custom Albums, and inline Album Detail."""
 
-    This panel is a compact horizontal row of album cards. Clicking a
-    card opens a detail dialog. The export button launches the export
-    engine with a progress bar.
-    """
-
-    def __init__(self, data_folder: Path, parent=None):
+    def __init__(
+        self,
+        data_folder: Optional[Path] = None,
+        parent: Optional[QWidget] = None,
+        main_window: Optional["MainWindow"] = None,
+    ) -> None:
         super().__init__(parent)
         self._data_folder = data_folder
-        self._export_worker: Optional[ExportWorker] = None
+        self._mw = main_window
+        self._smart_tiles: List[_AlbumTile] = []
+        self._custom_tiles: List[_AlbumTile] = []
+        self._detail_kind: str = ""
+        self._detail_key: str = ""
+        self._detail_rows: List[Any] = []
+        self._last_cols = 0
 
         self._build_ui()
 
-    def set_data_folder(self, data_folder: Path) -> None:
-        """Update the data folder and close any open dialogs."""
-        self._data_folder = data_folder
-        if hasattr(self, "_open_dialogs"):
-            for dialog in self._open_dialogs:
-                try:
-                    dialog.close()
-                except Exception:
-                    pass
-            self._open_dialogs.clear()
-
     def _build_ui(self) -> None:
-        """Build the albums panel UI."""
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 8, 0, 8)
-        layout.setSpacing(8)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # Header row: "Albums" title + Export button
-        header_row = QHBoxLayout()
+        self._stack = QStackedWidget()
+        outer.addWidget(self._stack, stretch=1)
 
-        header_label = QLabel("📁 Albums")
-        header_label.setStyleSheet("font-size: 15px; font-weight: bold;")
-        header_row.addWidget(header_label)
-        header_row.addStretch()
+        # Page 0: Overview
+        overview = QWidget()
+        ov_layout = QVBoxLayout(overview)
+        ov_layout.setContentsMargins(24, 18, 24, 20)
+        ov_layout.setSpacing(14)
 
-        self._export_btn = QPushButton("📤 Export Library")
-        self._export_btn.setFixedHeight(30)
-        self._export_btn.setStyleSheet(
-            "font-size: 12px; padding: 4px 12px;"
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(10)
+        title = QLabel("Albums")
+        title.setProperty("role", "pageTitle")
+        hdr.addWidget(title)
+
+        self._count_lbl = QLabel("0 albums")
+        self._count_lbl.setProperty("role", "caption")
+        hdr.addWidget(self._count_lbl, alignment=Qt.AlignmentFlag.AlignBottom)
+        hdr.addStretch(1)
+
+        self._new_album_btn = QPushButton("New album")
+        self._new_album_btn.setProperty("variant", "primary")
+        self._new_album_btn.clicked.connect(self._on_create_album)
+        hdr.addWidget(self._new_album_btn)
+        ov_layout.addLayout(hdr)
+
+        self._empty = EmptyStateWidget(
+            "No albums yet. Scan photos to generate smart albums or create a custom album.",
+            "New album",
         )
-        self._export_btn.clicked.connect(self._on_export_clicked)
-        header_row.addWidget(self._export_btn)
+        self._empty.action_triggered.connect(self._on_create_album)
+        ov_layout.addWidget(self._empty, stretch=1)
 
-        layout.addLayout(header_row)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_body = QWidget()
+        sb_lay = QVBoxLayout(self._scroll_body)
+        sb_lay.setContentsMargins(0, 0, 0, 0)
+        sb_lay.setSpacing(20)
 
-        # Album cards row — horizontal layout with the 3 album cards
-        self._cards_row = QHBoxLayout()
-        self._cards_row.setSpacing(10)
-        self._cards_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        layout.addLayout(self._cards_row)
+        # Smart albums section
+        self._smart_sec = QWidget()
+        sm_lay = QVBoxLayout(self._smart_sec)
+        sm_lay.setContentsMargins(0, 0, 0, 0)
+        sm_lay.setSpacing(10)
+        sm_hdr = QLabel("Smart albums")
+        sm_hdr.setProperty("role", "sectionTitle")
+        sm_lay.addWidget(sm_hdr)
+        self._smart_grid = QGridLayout()
+        self._smart_grid.setContentsMargins(0, 0, 0, 0)
+        self._smart_grid.setHorizontalSpacing(14)
+        self._smart_grid.setVerticalSpacing(14)
+        self._smart_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        sm_lay.addLayout(self._smart_grid)
+        sb_lay.addWidget(self._smart_sec)
 
-        # Export progress bar (hidden by default)
-        self._export_progress = QProgressBar()
-        self._export_progress.setVisible(False)
-        layout.addWidget(self._export_progress)
+        # Custom albums section
+        self._custom_sec = QWidget()
+        cu_lay = QVBoxLayout(self._custom_sec)
+        cu_lay.setContentsMargins(0, 0, 0, 0)
+        cu_lay.setSpacing(10)
+        cu_hdr = QLabel("Your albums")
+        cu_hdr.setProperty("role", "sectionTitle")
+        cu_lay.addWidget(cu_hdr)
+        self._custom_grid = QGridLayout()
+        self._custom_grid.setContentsMargins(0, 0, 0, 0)
+        self._custom_grid.setHorizontalSpacing(14)
+        self._custom_grid.setVerticalSpacing(14)
+        self._custom_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        cu_lay.addLayout(self._custom_grid)
+        sb_lay.addWidget(self._custom_sec)
 
-        self._export_label = QLabel("")
-        self._export_label.setStyleSheet("font-size: 12px; color: #555;")
-        self._export_label.setVisible(False)
-        layout.addWidget(self._export_label)
+        sb_lay.addStretch(1)
+        self._scroll.setWidget(self._scroll_body)
+        ov_layout.addWidget(self._scroll, stretch=1)
+        self._stack.addWidget(overview)
+
+        # Page 1: Inline Album Detail
+        detail = QWidget()
+        d_lay = QVBoxLayout(detail)
+        d_lay.setContentsMargins(24, 18, 24, 20)
+        d_lay.setSpacing(14)
+
+        d_hdr = QHBoxLayout()
+        d_hdr.setContentsMargins(0, 0, 0, 0)
+        d_hdr.setSpacing(10)
+
+        back_btn = QPushButton("Albums")
+        back_btn.setProperty("variant", "link")
+        back_btn.setIcon(get_icon("chevron_left", 15, get_theme_manager().tokens.text_secondary))
+        back_btn.setToolTip("Back to Albums")
+        back_btn.clicked.connect(self._show_overview)
+        d_hdr.addWidget(back_btn)
+
+        self._detail_title = QLabel("")
+        self._detail_title.setProperty("role", "pageTitle")
+        d_hdr.addWidget(self._detail_title)
+
+        self._detail_count = QLabel("")
+        self._detail_count.setProperty("role", "caption")
+        d_hdr.addWidget(self._detail_count, alignment=Qt.AlignmentFlag.AlignBottom)
+        d_hdr.addStretch(1)
+
+        self._detail_remove_btn = QPushButton("Remove selected")
+        self._detail_remove_btn.setVisible(False)
+        self._detail_remove_btn.clicked.connect(self._remove_selected_from_custom_album)
+        d_hdr.addWidget(self._detail_remove_btn)
+        d_lay.addLayout(d_hdr)
+
+        self._detail_photo_grid = PhotoGridView(thumb_size=GRID_THUMB_SIZE)
+        self._detail_photo_grid.photo_activated.connect(self._on_detail_photo_activated)
+        self._detail_photo_grid.favorite_toggled.connect(self._on_detail_fav_toggled)
+        self._detail_photo_grid.selection_changed.connect(self._on_detail_selection_changed)
+        d_lay.addWidget(self._detail_photo_grid, stretch=1)
+
+        self._detail_face_view = QListView()
+        self._detail_face_view.setViewMode(QListView.ViewMode.IconMode)
+        self._detail_face_view.setResizeMode(QListView.ResizeMode.Adjust)
+        self._detail_face_view.setUniformItemSizes(True)
+        self._detail_face_view.setMovement(QListView.Movement.Static)
+        self._detail_face_view.setFrameShape(QFrame.Shape.NoFrame)
+        self._detail_face_view.setMouseTracking(True)
+        self._detail_face_view.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._detail_face_view.setItemDelegate(_UnknownFaceDelegate(self._detail_face_view))
+        self._detail_face_view.clicked.connect(self._on_unknown_face_clicked)
+        self._detail_face_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._detail_face_view.customContextMenuRequested.connect(self._on_unknown_face_menu)
+        self._detail_face_view.setVisible(False)
+        d_lay.addWidget(self._detail_face_view, stretch=1)
+
+        self._stack.addWidget(detail)
+
+    def set_data_folder(self, data_folder: Optional[Path]) -> None:
+        self._data_folder = data_folder
+        self._show_overview()
+
+    def on_folder_changed(self) -> None:
+        self._data_folder = self._mw.data_folder if self._mw else None
+        self._show_overview()
+        self.refresh()
+
+    def on_hide(self) -> None:
+        self._clear_tiles()
+        self._detail_photo_grid.setModel(None)
+        self._detail_face_view.setModel(None)
+        self._detail_rows = []
+
+    def refresh(self) -> None:
+        if self._mw is not None:
+            self._data_folder = self._mw.data_folder
+        self.load_albums()
+
+    def _show_overview(self) -> None:
+        self._detail_photo_grid.setModel(None)
+        self._detail_face_view.setModel(None)
+        self._detail_rows = []
+        self._stack.setCurrentIndex(0)
 
     def load_albums(self) -> None:
-        """
-        Refresh the album cards with current counts from the database.
-
-        Called after pipeline completion and whenever the library changes.
-        """
-        # Clear existing cards
-        while self._cards_row.count():
-            item = self._cards_row.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
-        db_path = self._data_folder / "library.db"
-        if not db_path.is_file():
+        self._clear_tiles()
+        if self._data_folder is None or not (self._data_folder / "library.db").is_file():
+            self._count_lbl.setText("0 albums")
+            self._empty.setVisible(True)
+            self._scroll.setVisible(False)
             return
 
+        store = self._mw.collections_store if self._mw else None
         try:
-            with Database(db_path) as db:
-                # Count items for each album
-                group_count = len(db.get_group_photos())
-                unknown_count = len(db.get_unknown_faces())
-                docs_count = len(db.get_text_and_docs())
+            with Database(self._data_folder / "library.db") as db:
+                all_images = db.get_all_images_with_thumbs()
+                group_rows = db.get_group_photos()
+                unknown_rows = db.get_unknown_faces()
+                doc_rows = db.get_text_and_docs()
         except Exception:
+            log.exception("Failed loading albums")
+            all_images, group_rows, unknown_rows, doc_rows = [], [], [], []
+
+        if group_rows:
+            self._smart_tiles.append(
+                _AlbumTile(
+                    "smart", "group", "Group Photos", len(group_rows),
+                    group_rows[0]["thumb_path"], "people", editable=False,
+                )
+            )
+        if unknown_rows:
+            self._smart_tiles.append(
+                _AlbumTile(
+                    "smart", "unknown", "Unassigned Faces", len(unknown_rows),
+                    unknown_rows[0]["thumb_path"], "person", editable=False,
+                )
+            )
+        if doc_rows:
+            self._smart_tiles.append(
+                _AlbumTile(
+                    "smart", "docs", "Text & Documents", len(doc_rows),
+                    doc_rows[0]["thumb_path"], "doc", editable=False,
+                )
+            )
+
+        if store is not None:
+            for alb in store.list_albums():
+                photos = store.resolve_album_photos(alb["id"], all_images)
+                cover = photos[0]["thumb_path"] if photos else None
+                self._custom_tiles.append(
+                    _AlbumTile(
+                        "custom", alb["id"], alb["name"], len(photos),
+                        cover, "albums", editable=True,
+                    )
+                )
+
+        for tile in self._smart_tiles + self._custom_tiles:
+            tile.clicked.connect(self._open_album)
+            tile.rename_requested.connect(self._on_rename_album)
+            tile.delete_requested.connect(self._on_delete_album)
+
+        total = len(self._smart_tiles) + len(self._custom_tiles)
+        self._count_lbl.setText(f"{total} album{'' if total == 1 else 's'}")
+
+        if total == 0:
+            self._empty.setVisible(True)
+            self._scroll.setVisible(False)
             return
 
-        # Create and add album cards
-        if group_count > 0:
-            card = AlbumCard("group", "👥", "Group\nPhotos", group_count)
-            card.clicked.connect(self._on_album_clicked)
-            self._cards_row.addWidget(card)
+        self._empty.setVisible(False)
+        self._scroll.setVisible(True)
+        self._smart_sec.setVisible(bool(self._smart_tiles))
+        self._custom_sec.setVisible(bool(self._custom_tiles))
+        self._relayout_tiles(force=True)
 
-        if unknown_count > 0:
-            card = AlbumCard("unknown", "❓", "Unknown\nFaces", unknown_count)
-            card.clicked.connect(self._on_album_clicked)
-            self._cards_row.addWidget(card)
-
-        if docs_count > 0:
-            card = AlbumCard("docs", "📄", "Text &\nDocs", docs_count)
-            card.clicked.connect(self._on_album_clicked)
-            self._cards_row.addWidget(card)
-
-        # Add a stretch at the end so cards stay left-aligned
-        self._cards_row.addStretch()
-
-    def _on_album_clicked(self, album_type: str) -> None:
-        """
-        Handle album card click — open the detail view dialog.
-
-        Fetches the appropriate items from the database and opens
-        an AlbumDetailView dialog showing all photos/faces.
-        """
-        db_path = self._data_folder / "library.db"
-        if not db_path.is_file():
+    def _relayout_tiles(self, force: bool = False) -> None:
+        avail = max(240, self._scroll.viewport().width())
+        cols = max(2, (avail + 14) // (_ALBUM_TILE_W + 14))
+        if cols == self._last_cols and not force:
             return
+        self._last_cols = cols
+        for grid, tiles in (
+            (self._smart_grid, self._smart_tiles),
+            (self._custom_grid, self._custom_tiles),
+        ):
+            while grid.count():
+                grid.takeAt(0)
+            for i, tile in enumerate(tiles):
+                grid.addWidget(tile, i // cols, i % cols)
 
-        with Database(db_path) as db:
-            if album_type == "group":
-                items = db.get_group_photos()
-                title = "👥 Group Photos"
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._relayout_tiles()
+
+    def _clear_tiles(self) -> None:
+        self._smart_tiles.clear()
+        self._custom_tiles.clear()
+        self._last_cols = 0
+        for grid in (self._smart_grid, self._custom_grid):
+            while grid.count():
+                item = grid.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+
+    # ==================================================================
+    # Custom Album CRUD & Inline Detail View
+    # ==================================================================
+
+    def _on_create_album(self) -> None:
+        if self._mw is None or self._data_folder is None:
+            return
+        name, ok = QInputDialog.getText(self, "New Album", "Album name:")
+        if not ok or not name.strip():
+            return
+        self._mw.collections_store.create_album(name.strip())
+        self.load_albums()
+        self._mw._update_library_summary()
+        self._mw.show_toast(f"Created album \"{name.strip()}\".")
+
+    def _on_rename_album(self, album_id: str, current_name: str) -> None:
+        if self._mw is None:
+            return
+        new_name, ok = QInputDialog.getText(
+            self, "Rename Album", "Album name:", text=current_name
+        )
+        if ok and new_name.strip():
+            self._mw.collections_store.rename_album(album_id, new_name.strip())
+            self.load_albums()
+
+    def _on_delete_album(self, album_id: str, current_name: str) -> None:
+        if self._mw is None:
+            return
+        store = self._mw.collections_store
+        backup = store.delete_album(album_id)
+        self.load_albums()
+        self._mw._update_library_summary()
+        if backup is not None:
+            def _undo() -> None:
+                store.restore_album(backup)
+                self.load_albums()
+                self._mw._update_library_summary()
+
+            self._mw.show_toast(f"Deleted \"{current_name}\".", undo_callback=_undo)
+
+    def _open_album(self, kind: str, key: str) -> None:
+        if self._data_folder is None:
+            return
+        self._detail_kind = kind
+        self._detail_key = key
+        self._detail_remove_btn.setVisible(False)
+
+        with Database(self._data_folder / "library.db") as db:
+            if kind == "smart" and key == "group":
+                title = "Group Photos"
+                self._detail_rows = list(db.get_group_photos())
                 is_face = False
-            elif album_type == "unknown":
-                items = db.get_unknown_faces()
-                title = "❓ Unknown Faces"
+            elif kind == "smart" and key == "unknown":
+                title = "Unassigned Faces"
+                self._detail_rows = list(db.get_unknown_faces())
                 is_face = True
-            elif album_type == "docs":
-                items = db.get_text_and_docs()
-                title = "📄 Text & Documents"
+            elif kind == "smart" and key == "docs":
+                title = "Text & Documents"
+                self._detail_rows = list(db.get_text_and_docs())
                 is_face = False
             else:
-                return
+                store = self._mw.collections_store if self._mw else None
+                alb = next(
+                    (a for a in (store.list_albums() if store else []) if a["id"] == key),
+                    None,
+                )
+                title = alb["name"] if alb else "Album"
+                all_imgs = db.get_all_images_with_thumbs()
+                self._detail_rows = store.resolve_album_photos(key, all_imgs) if store else []
+                is_face = False
 
-        if not items:
-            QMessageBox.information(self, title, "No items in this album.")
+        self._detail_title.setText(title)
+        n = len(self._detail_rows)
+        noun = "face" if is_face else "photo"
+        self._detail_count.setText(f"{n:,} {noun}{'' if n == 1 else 's'}")
+
+        if is_face:
+            self._detail_photo_grid.setVisible(False)
+            self._detail_photo_grid.setModel(None)
+            self._detail_face_view.setVisible(True)
+            self._detail_face_view.setModel(_UnknownFacesModel(self._detail_rows))
+        else:
+            self._detail_face_view.setVisible(False)
+            self._detail_face_view.setModel(None)
+            self._detail_photo_grid.setVisible(True)
+            if self._mw:
+                favs = self._mw.collections_store.favorite_keys_for_rows(self._detail_rows)
+                self._detail_photo_grid.set_favorite_ids(favs)
+            self._detail_photo_grid.setModel(
+                PhotoGridModel(self._detail_rows, GRID_THUMB_SIZE)
+            )
+
+        self._stack.setCurrentIndex(1)
+
+    def _on_detail_photo_activated(self, row: Any) -> None:
+        if self._mw:
+            self._mw._open_photo_viewer(row, self._detail_rows)
+
+    def _on_detail_fav_toggled(self, row: Any) -> None:
+        if self._mw is None:
             return
+        self._mw.collections_store.toggle_favorite(row)
+        self._mw._update_library_summary()
+        favs = self._mw.collections_store.favorite_keys_for_rows(self._detail_rows)
+        self._detail_photo_grid.set_favorite_ids(favs)
 
-        # Open as non-modal so PhotoViewer can appear on top
-        dialog = AlbumDetailView(
-            title=title,
-            items=items,
-            data_folder=self._data_folder,
-            is_face_album=is_face,
-            parent=self,
-        )
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.show()
-        # Store reference so it's not garbage-collected
-        if not hasattr(self, '_open_dialogs'):
-            self._open_dialogs = []
-        self._open_dialogs.append(dialog)
-        dialog.finished.connect(lambda _, d=dialog: (
-            self._open_dialogs.remove(d) if d in self._open_dialogs else None
-        ))
+    def _on_detail_selection_changed(self, count: int) -> None:
+        self._detail_remove_btn.setVisible(self._detail_kind == "custom" and count > 0)
 
-    # ──────────────────────────────────────────────────────────────────
-    # Export
-    # ──────────────────────────────────────────────────────────────────
-
-    def _on_export_clicked(self) -> None:
-        """
-        Handle Export button click — show options dialog and start export.
-        """
-        # Show export options dialog configured with current data folder
-        dialog = ExportOptionsDialog(data_folder=self._data_folder, parent=self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+    def _remove_selected_from_custom_album(self) -> None:
+        if self._mw is None or self._detail_kind != "custom":
             return
-
-        if dialog.export_path is None:
+        sel = self._detail_photo_grid.selected_rows()
+        if not sel:
             return
+        self._mw.collections_store.remove_from_album(self._detail_key, sel)
+        self._open_album("custom", self._detail_key)
+        self._mw._update_library_summary()
 
-        # Disable the export button while running
-        self._export_btn.setEnabled(False)
-        self._export_btn.setText("Exporting…")
-        self._export_progress.setVisible(True)
-        self._export_progress.setRange(0, 0)  # indeterminate initially
-        self._export_label.setVisible(True)
-        self._export_label.setText("Starting export…")
+    def _on_unknown_face_clicked(self, index: QModelIndex) -> None:
+        face = index.data(Qt.ItemDataRole.UserRole)
+        if face is None or self._data_folder is None:
+            return
+        with Database(self._data_folder / "library.db") as db:
+            img = db.get_image_by_id(face["image_id"])
+        if img is not None and self._mw:
+            self._mw._open_photo_viewer(img)
 
-        # Create and start the export worker thread with selective person filter
-        self._export_worker = ExportWorker(
-            data_folder=self._data_folder,
-            export_root=dialog.export_path,
-            person_ids=dialog.selected_person_ids(),
-            include_group=dialog.cb_group.isChecked(),
-            include_unknown=dialog.cb_unknown.isChecked(),
-            include_docs=dialog.cb_docs.isChecked(),
-        )
-        self._export_worker.progress.connect(self._on_export_progress)
-        self._export_worker.finished.connect(self._on_export_finished)
-        self._export_worker.error.connect(self._on_export_error)
-        self._export_worker.start()
+    def _on_unknown_face_menu(self, pos) -> None:
+        idx = self._detail_face_view.indexAt(pos)
+        if not idx.isValid() or self._data_folder is None:
+            return
+        face = idx.data(Qt.ItemDataRole.UserRole)
+        if face is None:
+            return
+        menu = QMenu(self)
+        view_act = menu.addAction("View full photo")
+        assign_act = menu.addAction("Assign to person...")
+        act = menu.exec(self._detail_face_view.viewport().mapToGlobal(pos))
+        if act == view_act:
+            self._on_unknown_face_clicked(idx)
+        elif act == assign_act:
+            from autosorter.app.people_panel import MoveFaceDialog
 
-    def _on_export_progress(self, done: int, total: int, detail: str) -> None:
-        """Update progress bar during export."""
-        if total > 0:
-            self._export_progress.setRange(0, total)
-            self._export_progress.setValue(done)
-        self._export_label.setText(detail)
-
-    def _on_export_finished(self, result: dict) -> None:
-        """Handle export completion — show summary and re-enable button."""
-        self._export_btn.setEnabled(True)
-        self._export_btn.setText("📤 Export Library")
-        self._export_progress.setVisible(False)
-        self._export_label.setVisible(False)
-        self._export_worker = None
-
-        # Build a readable summary message
-        parts = []
-        if result["persons_exported"] > 0:
-            parts.append(f"{result['persons_exported']} person folders")
-        if result["files_copied"] > 0:
-            parts.append(f"{result['files_copied']} files copied")
-        if result["files_skipped"] > 0:
-            parts.append(f"{result['files_skipped']} files skipped (already exported)")
-        if result.get("cancelled"):
-            parts.append("⚠️ Export was cancelled")
-
-        summary = ". ".join(parts) if parts else "No files to export."
-
-        QMessageBox.information(
-            self,
-            "📤 Export Complete",
-            f"Export finished!\n\n{summary}",
-        )
-
-    def _on_export_error(self, message: str) -> None:
-        """Handle export error."""
-        self._export_btn.setEnabled(True)
-        self._export_btn.setText("📤 Export Library")
-        self._export_progress.setVisible(False)
-        self._export_label.setVisible(False)
-        self._export_worker = None
-
-        QMessageBox.critical(
-            self,
-            "Export Error",
-            f"Export failed:\n\n{message}",
-        )
+            dialog = MoveFaceDialog(None, self._data_folder, self)
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                target_id, new_name = dialog.get_result()
+                with Database(self._data_folder / "library.db") as db:
+                    if target_id == -1 and new_name:
+                        db.create_person_for_face(face["id"], new_name)
+                    elif target_id and target_id > 0:
+                        db.reassign_face(face["id"], target_id)
+                self._open_album("smart", "unknown")
+                if self._mw:
+                    self._mw._update_library_summary()
