@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from autosorter.app.icons import get_icon
 from autosorter.app.photo_grid import GRID_THUMB_SIZE, PhotoGridModel, PhotoGridView
 from autosorter.app.theme import ThemeTokens, get_theme_manager
-from autosorter.app.widgets import EmptyStateWidget
+from autosorter.app.widgets import EmptyStateWidget, PageHeader
 from autosorter.core.db import Database
 
 if TYPE_CHECKING:
@@ -99,23 +99,10 @@ class _BaseGalleryPage(QWidget):
         root.setContentsMargins(24, 18, 24, 20)
         root.setSpacing(14)
 
-        # Header row
-        hdr = QHBoxLayout()
-        hdr.setContentsMargins(0, 0, 0, 0)
-        hdr.setSpacing(10)
-
-        title_col = QHBoxLayout()
-        title_col.setSpacing(10)
-        self._title_lbl = QLabel("Favorites" if self._favorites_only else "Photos")
-        self._title_lbl.setProperty("role", "pageTitle")
-        title_col.addWidget(self._title_lbl)
-
-        self._count_lbl = QLabel("0 photos")
-        self._count_lbl.setProperty("role", "caption")
-        title_col.addWidget(self._count_lbl, alignment=Qt.AlignmentFlag.AlignBottom)
-        hdr.addLayout(title_col)
-
-        hdr.addStretch(1)
+        # Shared page header
+        self._header = PageHeader("Favorites" if self._favorites_only else "Photos", "0 photos")
+        self._title_lbl = self._header.title_lbl
+        self._count_lbl = self._header.count_lbl
 
         self._sort_combo = QComboBox()
         self._sort_combo.addItem("Newest first", "newest")
@@ -128,15 +115,15 @@ class _BaseGalleryPage(QWidget):
         self._sort_chevron = QLabel()
         self._sort_chevron.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         combo_lay.addWidget(self._sort_chevron, alignment=Qt.AlignmentFlag.AlignVCenter)
-        hdr.addWidget(self._sort_combo)
+        self._header.add_action(self._sort_combo)
 
         self._select_btn = QPushButton("Select")
         self._select_btn.setCheckable(True)
         self._select_btn.setToolTip("Toggle multi-selection mode")
         self._select_btn.toggled.connect(self._on_select_toggled)
-        hdr.addWidget(self._select_btn)
+        self._header.add_action(self._select_btn)
 
-        root.addLayout(hdr)
+        root.addWidget(self._header)
 
         # Empty state
         if self._favorites_only:

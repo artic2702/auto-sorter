@@ -439,18 +439,14 @@ class MainWindow(QMainWindow):
         return FavoritesPage(self)
 
     def _build_export_page(self) -> QWidget:
-        return _LazyPlaceholderPage(
-            "Export organized person folders to any destination.",
-            "Go to Home",
-            lambda: self.navigate_to("home"),
-        )
+        from autosorter.app.export_page import ExportPage
+
+        return ExportPage(self)
 
     def _build_settings_page(self) -> QWidget:
-        return _LazyPlaceholderPage(
-            "Appearance, scan speed, and folder settings.",
-            "Go to Home",
-            lambda: self.navigate_to("home"),
-        )
+        from autosorter.app.settings_page import SettingsPage
+
+        return SettingsPage(self)
 
     def _get_or_create_page(self, key: str) -> QWidget:
         if key in self._pages:
@@ -945,6 +941,7 @@ class MainWindow(QMainWindow):
             image_list=image_list,
             collections_store=self._collections,
             on_favorite_changed=self._update_library_summary,
+            on_person_clicked=self._jump_to_person,
         )
         viewer.changed.connect(self._refresh_current_page)
         viewer.show()
@@ -982,6 +979,13 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._settings.setValue("ui/geometry", self.saveGeometry())
+        exp = self._pages.get("export")
+        if exp is not None and hasattr(exp, "_cancel_export"):
+            try:
+                exp._cancel_export()
+                exp._cleanup_worker()
+            except Exception:
+                pass
         for viewer in list(self._viewers):
             try:
                 viewer.close()

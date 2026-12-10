@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 
 from autosorter.app.collections_store import CollectionsStore
 from autosorter.app.icons import get_icon
-from autosorter.app.widgets import ElidedLabel
+from autosorter.app.widgets import ElidedLabel, person_label_map
 from autosorter.core.db import Database
 from autosorter.core.thumbnailer import _read_image_safe
 
@@ -102,6 +102,7 @@ class PhotoViewer(QWidget):
         image_list: Optional[List[Any]] = None,
         collections_store: Optional[CollectionsStore] = None,
         on_favorite_changed: Optional[Callable[[], None]] = None,
+        on_person_clicked: Optional[Callable[[int], None]] = None,
     ) -> None:
         super().__init__(parent)
         self._data_folder = data_folder
@@ -109,6 +110,7 @@ class PhotoViewer(QWidget):
             CollectionsStore(data_folder) if data_folder else None
         )
         self._on_favorite_changed = on_favorite_changed
+        self._on_person_clicked = on_person_clicked
         self._similar_panels: list = []
 
         self._image_list: List[Any] = list(image_list or [])
@@ -125,6 +127,7 @@ class PhotoViewer(QWidget):
         self.setWindowTitle(Path(image_path).name)
         self.resize(1040, 760)
         self.setMinimumSize(640, 440)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setStyleSheet("PhotoViewer { background-color: #111113; color: #f3f3f4; }")
 
         self._build_ui()
@@ -146,51 +149,77 @@ class PhotoViewer(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Top toolbar
+        # Top toolbar (scoped ID avoids QLabel inheriting QFrame bottom border)
         toolbar = QFrame()
+        toolbar.setObjectName("ViewerToolbar")
         toolbar.setFixedHeight(48)
         toolbar.setStyleSheet(
-            "QFrame { background-color: #18181b; border-bottom: 1px solid rgba(255,255,255,0.08); }"
-            "QPushButton { background: transparent; border: none; border-radius: 6px; "
+            "#ViewerToolbar { background-color: #18181b; border-bottom: 1px solid rgba(255,255,255,0.08); }"
+            "#ViewerToolbar QLabel { background: transparent; border: none; }"
+            "#ViewerToolbar QPushButton { background: transparent; border: none; border-radius: 6px; "
             "color: #f3f3f4; padding: 5px 8px; font-size: 12px; }"
-            "QPushButton:hover { background-color: rgba(255,255,255,0.08); }"
-            "QPushButton:checked { background-color: rgba(59,130,246,0.18); color: #ffffff; }"
-            "QPushButton:disabled { color: #5e5e66; }"
+            "#ViewerToolbar QPushButton:hover { background-color: rgba(255,255,255,0.08); }"
+            "#ViewerToolbar QPushButton:checked { background-color: rgba(59,130,246,0.22); color: #ffffff; }"
+            "#ViewerToolbar QPushButton:disabled { color: #5e5e66; }"
         )
         tb = QHBoxLayout(toolbar)
         tb.setContentsMargins(14, 6, 14, 6)
         tb.setSpacing(6)
 
         self._title_lbl = ElidedLabel(Path(self._image_path).name, Qt.TextElideMode.ElideMiddle)
+        self._title_lbl.setSizePolicy(
+            self._title_lbl.sizePolicy().Policy.Maximum,
+            self._title_lbl.sizePolicy().Policy.Preferred,
+        )
         self._title_lbl.setStyleSheet("font-size: 13px; font-weight: 600; color: #f3f3f4;")
-        tb.addWidget(self._title_lbl, stretch=1)
+        tb.addWidget(self._title_lbl)
+
+        self._pos_lbl = QLabel("")
+        self._pos_lbl.setStyleSheet("font-size: 12px; color: #a8a8b0; padding-left: 4px;")
+        tb.addWidget(self._pos_lbl)
+
+        tb.addStretch(1)
 
         # Navigation arrows
         self._prev_btn = QPushButton()
+        self._prev_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._prev_btn.setIcon(get_icon("chevron_left", 16, "#f3f3f4"))
         self._prev_btn.setToolTip("Previous photo (Left arrow)")
         self._prev_btn.clicked.connect(lambda: self._step(-1))
         tb.addWidget(self._prev_btn)
 
         self._next_btn = QPushButton()
+        self._next_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._next_btn.setIcon(get_icon("chevron_right", 16, "#f3f3f4"))
         self._next_btn.setToolTip("Next photo (Right arrow)")
         self._next_btn.clicked.connect(lambda: self._step(1))
         tb.addWidget(self._next_btn)
 
-        # Zoom controls
+        # Zoom controls (live percentage + Fit toggle)
         self._zoom_out_btn = QPushButton()
+        self._zoom_out_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._zoom_out_btn.setIcon(get_icon("zoom_out", 16, "#f3f3f4"))
         self._zoom_out_btn.setToolTip("Zoom out (-)")
         self._zoom_out_btn.clicked.connect(lambda: self._adjust_zoom(0.8))
         tb.addWidget(self._zoom_out_btn)
 
-        self._zoom_lbl = QPushButton("Fit")
-        self._zoom_lbl.setToolTip("Reset zoom to fit (0)")
-        self._zoom_lbl.clicked.connect(self._reset_zoom_fit)
+        self._zoom_lbl = QLabel("100%")
+        self._zoom_lbl.setMinimumWidth(42)
+        self._zoom_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._zoom_lbl.setStyleSheet("font-size: 12px; color: #a8a8b0;")
+        self._zoom_lbl.setToolTip("Current zoom level")
         tb.addWidget(self._zoom_lbl)
 
+        self._fit_btn = QPushButton("Fit")
+        self._fit_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._fit_btn.setCheckable(True)
+        self._fit_btn.setChecked(True)
+        self._fit_btn.setToolTip("Fit photo to window (0)")
+        self._fit_btn.clicked.connect(self._reset_zoom_fit)
+        tb.addWidget(self._fit_btn)
+
         self._zoom_in_btn = QPushButton()
+        self._zoom_in_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._zoom_in_btn.setIcon(get_icon("zoom_in", 16, "#f3f3f4"))
         self._zoom_in_btn.setToolTip("Zoom in (+)")
         self._zoom_in_btn.clicked.connect(lambda: self._adjust_zoom(1.25))
@@ -198,6 +227,7 @@ class PhotoViewer(QWidget):
 
         # Face tags toggle
         self._tags_btn = QPushButton("Face tags")
+        self._tags_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._tags_btn.setIcon(get_icon("tag", 15, "#f3f3f4"))
         self._tags_btn.setCheckable(True)
         self._tags_btn.setChecked(True)
@@ -207,20 +237,23 @@ class PhotoViewer(QWidget):
 
         # Favorite button
         self._fav_btn = QPushButton()
+        self._fav_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._fav_btn.setToolTip("Add to favorites (F)")
         self._fav_btn.clicked.connect(self._toggle_favorite)
         tb.addWidget(self._fav_btn)
 
         # Info drawer toggle
         self._info_btn = QPushButton()
+        self._info_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._info_btn.setIcon(get_icon("info", 16, "#f3f3f4"))
         self._info_btn.setCheckable(True)
-        self._info_btn.setToolTip("Photo info (I)")
+        self._info_btn.setToolTip("Photo details (I)")
         self._info_btn.toggled.connect(self._toggle_info_drawer)
         tb.addWidget(self._info_btn)
 
         # Close
         close_btn = QPushButton()
+        close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         close_btn.setIcon(get_icon("close", 16, "#f3f3f4"))
         close_btn.setToolTip("Close viewer (Esc)")
         close_btn.clicked.connect(self.close)
@@ -246,27 +279,47 @@ class PhotoViewer(QWidget):
 
         # Info drawer
         self._info_drawer = QFrame()
-        self._info_drawer.setFixedWidth(260)
+        self._info_drawer.setObjectName("ViewerInfoDrawer")
+        self._info_drawer.setFixedWidth(268)
         self._info_drawer.setStyleSheet(
-            "QFrame { background-color: #18181b; border-left: 1px solid rgba(255,255,255,0.08); }"
-            "QLabel { color: #f3f3f4; background: transparent; border: none; }"
+            "#ViewerInfoDrawer { background-color: #18181b; border-left: 1px solid rgba(255,255,255,0.08); }"
+            "#ViewerInfoDrawer QLabel { color: #f3f3f4; background: transparent; border: none; }"
+            "#ViewerInfoDrawer QPushButton { background: transparent; border: none; border-radius: 4px; "
+            "color: #60a5fa; text-align: left; padding: 3px 6px; font-size: 12px; }"
+            "#ViewerInfoDrawer QPushButton:hover { background-color: rgba(255,255,255,0.08); color: #93c5fd; }"
         )
         drawer_layout = QVBoxLayout(self._info_drawer)
-        drawer_layout.setContentsMargins(16, 16, 16, 16)
-        drawer_layout.setSpacing(10)
+        drawer_layout.setContentsMargins(18, 18, 18, 18)
+        drawer_layout.setSpacing(14)
 
         drawer_title = QLabel("Details")
         drawer_title.setStyleSheet("font-size: 13px; font-weight: 600;")
         drawer_layout.addWidget(drawer_title)
 
+        self._info_details_box = QWidget()
+        self._info_details_lay = QVBoxLayout(self._info_details_box)
+        self._info_details_lay.setContentsMargins(0, 0, 0, 0)
+        self._info_details_lay.setSpacing(8)
+        drawer_layout.addWidget(self._info_details_box)
+
+        # Keep compatibility label summarizing details
         self._info_details_lbl = QLabel("")
-        self._info_details_lbl.setWordWrap(True)
-        self._info_details_lbl.setStyleSheet("font-size: 12px; color: #a8a8b0; line-height: 1.5;")
+        self._info_details_lbl.setVisible(False)
         drawer_layout.addWidget(self._info_details_lbl)
+
+        self._people_hdr = QLabel("People in photo")
+        self._people_hdr.setStyleSheet("font-size: 12px; font-weight: 600; color: #f3f3f4; margin-top: 4px;")
+        drawer_layout.addWidget(self._people_hdr)
+
+        self._info_people_box = QWidget()
+        self._info_people_lay = QVBoxLayout(self._info_people_box)
+        self._info_people_lay.setContentsMargins(0, 0, 0, 0)
+        self._info_people_lay.setSpacing(4)
+        drawer_layout.addWidget(self._info_people_box)
 
         self._info_people_lbl = QLabel("")
         self._info_people_lbl.setWordWrap(True)
-        self._info_people_lbl.setStyleSheet("font-size: 12px; color: #f3f3f4;")
+        self._info_people_lbl.setStyleSheet("font-size: 12px; color: #a8a8b0;")
         drawer_layout.addWidget(self._info_people_lbl)
 
         drawer_layout.addStretch(1)
@@ -290,6 +343,12 @@ class PhotoViewer(QWidget):
     def _load_current_image(self) -> None:
         self._title_lbl.setText(Path(self._image_path).name)
         self.setWindowTitle(Path(self._image_path).name)
+
+        if 0 <= self._current_index < len(self._image_list) and len(self._image_list) > 0:
+            self._pos_lbl.setText(f"{self._current_index + 1} of {len(self._image_list)}")
+            self._pos_lbl.setVisible(True)
+        else:
+            self._pos_lbl.setVisible(False)
 
         has_nav = len(self._image_list) > 1
         self._prev_btn.setVisible(has_nav)
@@ -326,14 +385,11 @@ class PhotoViewer(QWidget):
                         ref = db.get_face_by_id(f["id"])
                         fresh.append(ref if ref else f)
                     self._faces = fresh
+                all_names = person_label_map(db.get_all_persons())
                 for f in self._faces:
                     pid = f["person_id"]
-                    if pid and pid not in names:
-                        p = db.get_person_by_id(pid)
-                        if p:
-                            names[pid] = (
-                                p["display_name"] if p["name_is_user_set"] else "Name this person"
-                            )
+                    if pid and pid in all_names:
+                        names[pid] = all_names[pid]
         return self._faces, names
 
     def _render_pixmap(self) -> None:
@@ -352,7 +408,7 @@ class PhotoViewer(QWidget):
                 Qt.TransformationMode.SmoothTransformation,
             )
             self._zoom_factor = display.width() / max(1, self._raw_pixmap.width())
-            self._zoom_lbl.setText("Fit")
+            self._fit_btn.setChecked(True)
         else:
             target_w = max(40, int(round(self._raw_pixmap.width() * self._zoom_factor)))
             target_h = max(40, int(round(self._raw_pixmap.height() * self._zoom_factor)))
@@ -362,7 +418,8 @@ class PhotoViewer(QWidget):
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            self._zoom_lbl.setText(f"{int(round(self._zoom_factor * 100))}%")
+            self._fit_btn.setChecked(False)
+        self._zoom_lbl.setText(f"{int(round(self._zoom_factor * 100))}%")
 
         faces, names = self._refresh_faces_and_names()
         face_rects: List[Tuple[QRect, dict]] = []
@@ -450,19 +507,74 @@ class PhotoViewer(QWidget):
         row = self._current_image_row()
         taken = row["taken_at"] if row is not None and "taken_at" in row.keys() and row["taken_at"] else "Not recorded"
         self._info_details_lbl.setText(
-            f"File: {p.name}\n"
-            f"Folder: {p.parent.name}\n"
-            f"Size: {size_txt}\n"
-            f"Dimensions: {dims}\n"
-            f"Date: {taken}"
+            f"File: {p.name}\nFolder: {p.parent.name}\nSize: {size_txt}\n"
+            f"Dimensions: {dims}\nDate: {taken}"
         )
 
+        while self._info_details_lay.count():
+            w = self._info_details_lay.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+        for key, val in (
+            ("File", p.name),
+            ("Folder", p.parent.name),
+            ("Size", size_txt),
+            ("Dimensions", dims),
+            ("Date", taken),
+        ):
+            line = QWidget()
+            hl = QHBoxLayout(line)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(8)
+            k_lbl = QLabel(key)
+            k_lbl.setStyleSheet("font-size: 12px; color: #71717a; min-width: 74px;")
+            hl.addWidget(k_lbl, alignment=Qt.AlignmentFlag.AlignTop)
+            v_lbl = QLabel(str(val))
+            v_lbl.setWordWrap(True)
+            v_lbl.setStyleSheet("font-size: 12px; color: #f3f3f4;")
+            hl.addWidget(v_lbl, stretch=1)
+            self._info_details_lay.addWidget(line)
+
+        while self._info_people_lay.count():
+            w = self._info_people_lay.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+
         faces, names = self._refresh_faces_and_names()
-        if not faces:
-            self._info_people_lbl.setText("Faces: None detected")
+        seen_pids = set()
+        named_people: List[Tuple[Optional[int], str]] = []
+        for f in faces:
+            pid = f["person_id"]
+            if pid:
+                if pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                named_people.append((pid, names.get(pid, "Unnamed")))
+            else:
+                named_people.append((None, "Unassigned face"))
+
+        if not named_people:
+            self._info_people_lbl.setText("No faces detected")
+            self._info_people_lbl.setVisible(True)
         else:
-            labels = [names.get(f["person_id"], "Unknown") for f in faces]
-            self._info_people_lbl.setText(f"People ({len(faces)}): " + ", ".join(labels))
+            self._info_people_lbl.setVisible(False)
+            for pid, label in named_people:
+                if pid is not None:
+                    btn = QPushButton(label)
+                    btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn.setToolTip(f"Open {label} in People")
+                    btn.clicked.connect(lambda _=False, p_id=pid: self._open_person_in_app(p_id))
+                    self._info_people_lay.addWidget(btn)
+                else:
+                    lbl = QLabel(label)
+                    lbl.setStyleSheet("font-size: 12px; color: #a8a8b0; padding: 2px 6px;")
+                    self._info_people_lay.addWidget(lbl)
+
+    def _open_person_in_app(self, person_id: int) -> None:
+        if self._on_person_clicked is not None:
+            self._on_person_clicked(person_id)
+            self.close()
 
     # ==================================================================
     # Favorites & Face Context Menu

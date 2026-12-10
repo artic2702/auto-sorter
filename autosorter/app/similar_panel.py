@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
     QFrame,
@@ -19,14 +19,19 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from autosorter.app.icons import get_icon_pixmap
+from autosorter.app.icons import get_icon, get_icon_pixmap
 from autosorter.app.theme import ThemeTokens, get_theme_manager
-from autosorter.app.widgets import AvatarLabel, ElidedLabel, EmptyStateWidget
+from autosorter.app.widgets import (
+    AvatarLabel,
+    ElidedLabel,
+    EmptyStateWidget,
+    PageHeader,
+    person_label_map,
+)
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
 
@@ -36,6 +41,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 TOP_K = 24
+MIN_SIMILARITY = 0.35
 _RESULT_CELL_W = 124
 _RESULT_THUMB_SZ = 112
 
@@ -59,20 +65,20 @@ class _FacePickerChip(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self.setFixedWidth(82)
+        self.setFixedWidth(78)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(4, 4, 4, 6)
+        lay.setContentsMargins(4, 4, 4, 5)
         lay.setSpacing(4)
         lay.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
-        self._avatar = AvatarLabel(54)
+        self._avatar = AvatarLabel(46)
         self._avatar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._avatar.set_person(thumb_path, label_text)
         lay.addWidget(self._avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         lbl = ElidedLabel(label_text, Qt.TextElideMode.ElideRight)
-        lbl.setFixedWidth(72)
+        lbl.setFixedWidth(68)
         lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         lbl.setProperty("role", "caption")
         lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -133,7 +139,7 @@ class _SimilarResultTile(QFrame):
 
         get_theme_manager().theme_changed.connect(self._on_theme_changed)
 
-        pct = max(0, min(100, int(round(similarity * 100))))
+        pct = max(1, min(100, int(round(similarity * 100))))
         score_lbl = QLabel(f"{pct}% match")
         score_lbl.setStyleSheet("font-size: 13px; font-weight: 500;")
         score_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -216,26 +222,18 @@ class SimilarPanel(QWidget):
 
         self._build_ui()
         get_theme_manager().theme_changed.connect(self._on_theme_changed)
+        self._apply_theme(get_theme_manager().tokens)
         self.refresh()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 18, 18, 20)
-        root.setSpacing(14)
+        root.setSpacing(12)
 
-        hdr = QHBoxLayout()
-        hdr.setContentsMargins(6, 0, 6, 0)
-        hdr.setSpacing(10)
-
-        title = QLabel("Similar")
-        title.setProperty("role", "pageTitle")
-        hdr.addWidget(title)
-
-        self._subtitle = QLabel("Visual matches across your scanned faces")
-        self._subtitle.setProperty("role", "caption")
-        hdr.addWidget(self._subtitle, alignment=Qt.AlignmentFlag.AlignBottom)
-        hdr.addStretch(1)
-        root.addLayout(hdr)
+        self._header = PageHeader("Similar")
+        self._header.setContentsMargins(6, 0, 6, 0)
+        self._count_lbl = self._header.count_lbl
+        root.addWidget(self._header)
 
         self._empty = EmptyStateWidget(
             "Need at least two recognized faces to compare. Scan a photo folder from Home first.",
@@ -245,51 +243,89 @@ class SimilarPanel(QWidget):
             self._empty.action_triggered.connect(lambda: self._mw.navigate_to("home"))
         root.addWidget(self._empty, stretch=1)
 
-        self._content = QWidget()
-        c_lay = QVBoxLayout(self._content)
-        c_lay.setContentsMargins(0, 0, 0, 0)
-        c_lay.setSpacing(14)
+        # Single outer vertical scroll area so the entire page scrolls smoothly as one
+        self._content = QScrollArea()
+        self._content.setWidgetResizable(True)
+        self._content.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._content.setFrameShape(QFrame.Shape.NoFrame)
 
-        # Face picker row (shown in sidebar mode so user can choose any face)
+        body = QWidget()
+        c_lay = QVBoxLayout(body)
+        c_lay.setContentsMargins(0, 0, 0, 0)
+        c_lay.setSpacing(12)
+
+        # Face picker row (horizontally scrollable with arrow hints)
         self._picker_section = QWidget()
         pk_lay = QVBoxLayout(self._picker_section)
         pk_lay.setContentsMargins(0, 0, 0, 0)
-        pk_lay.setSpacing(8)
+        pk_lay.setSpacing(6)
         pk_hdr = QLabel("Choose a face to match")
         pk_hdr.setProperty("role", "sectionTitle")
         pk_hdr.setContentsMargins(6, 0, 6, 0)
         pk_lay.addWidget(pk_hdr)
 
+        pk_bar = QHBoxLayout()
+        pk_bar.setContentsMargins(6, 0, 6, 0)
+        pk_bar.setSpacing(4)
+
+        self._pk_left_btn = QPushButton()
+        self._pk_left_btn.setProperty("variant", "icon")
+        self._pk_left_btn.setFixedSize(24, 68)
+        self._pk_left_btn.setToolTip("Scroll faces left")
+        self._pk_left_btn.clicked.connect(lambda: self._scroll_picker(-180))
+        self._pk_left_btn.setVisible(False)
+        pk_bar.addWidget(self._pk_left_btn)
+
+        self._picker_scroll = QScrollArea()
+        self._picker_scroll.setWidgetResizable(True)
+        self._picker_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._picker_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._picker_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._picker_scroll.setFixedHeight(78)
+        self._picker_scroll.horizontalScrollBar().valueChanged.connect(
+            lambda _v: self._update_picker_arrows()
+        )
+        self._picker_scroll.horizontalScrollBar().rangeChanged.connect(
+            lambda _a, _b: self._update_picker_arrows()
+        )
+
         self._picker_row_w = QWidget()
         self._picker_row = QHBoxLayout(self._picker_row_w)
-        self._picker_row.setContentsMargins(6, 0, 6, 0)
-        self._picker_row.setSpacing(8)
+        self._picker_row.setContentsMargins(0, 0, 0, 0)
+        self._picker_row.setSpacing(6)
         self._picker_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        pk_lay.addWidget(self._picker_row_w)
+        self._picker_scroll.setWidget(self._picker_row_w)
+        pk_bar.addWidget(self._picker_scroll, stretch=1)
+
+        self._pk_right_btn = QPushButton()
+        self._pk_right_btn.setProperty("variant", "icon")
+        self._pk_right_btn.setFixedSize(24, 68)
+        self._pk_right_btn.setToolTip("Scroll faces right")
+        self._pk_right_btn.clicked.connect(lambda: self._scroll_picker(180))
+        self._pk_right_btn.setVisible(False)
+        pk_bar.addWidget(self._pk_right_btn)
+
+        pk_lay.addLayout(pk_bar)
         c_lay.addWidget(self._picker_section)
 
-        # Query summary row
+        # Compact query summary row with "Open photo" right beside the selected face
         q_row = QHBoxLayout()
         q_row.setContentsMargins(6, 0, 6, 0)
-        q_row.setSpacing(12)
-        self._query_avatar = AvatarLabel(56)
+        q_row.setSpacing(10)
+        self._query_avatar = AvatarLabel(48)
         q_row.addWidget(self._query_avatar)
 
-        q_info = QVBoxLayout()
-        q_info.setSpacing(2)
         self._query_name = QLabel("")
         self._query_name.setProperty("role", "sectionTitle")
-        q_info.addWidget(self._query_name)
-        self._query_meta = QLabel("")
-        self._query_meta.setProperty("role", "caption")
-        q_info.addWidget(self._query_meta)
-        q_row.addLayout(q_info, stretch=1)
+        q_row.addWidget(self._query_name, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         self._open_query_btn = QPushButton("Open photo")
         self._open_query_btn.setProperty("variant", "link")
-        self._open_query_btn.setProperty("edge", "right")
+        self._open_query_btn.setToolTip("Open this photo in the viewer")
         self._open_query_btn.clicked.connect(self._open_query_photo)
-        q_row.addWidget(self._open_query_btn)
+        q_row.addWidget(self._open_query_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        q_row.addStretch(1)
         c_lay.addLayout(q_row)
 
         div_row = QHBoxLayout()
@@ -307,19 +343,38 @@ class SimilarPanel(QWidget):
         res_hdr.setContentsMargins(6, 0, 6, 0)
         c_lay.addWidget(res_hdr)
 
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._no_matches_lbl = QLabel(
+            "No close face matches found for this face yet."
+        )
+        self._no_matches_lbl.setProperty("role", "secondary")
+        self._no_matches_lbl.setContentsMargins(6, 18, 6, 18)
+        self._no_matches_lbl.setVisible(False)
+        c_lay.addWidget(self._no_matches_lbl)
+
         self._grid_container = QWidget()
         self._grid = QGridLayout(self._grid_container)
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setHorizontalSpacing(8)
         self._grid.setVerticalSpacing(8)
         self._grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        self._scroll.setWidget(self._grid_container)
-        c_lay.addWidget(self._scroll, stretch=1)
+        c_lay.addWidget(self._grid_container)
+        c_lay.addStretch(1)
 
+        self._content.setWidget(body)
         root.addWidget(self._content, stretch=1)
+
+    def _scroll_picker(self, delta: int) -> None:
+        sb = self._picker_scroll.horizontalScrollBar()
+        sb.setValue(max(0, min(sb.maximum(), sb.value() + delta)))
+
+    def _update_picker_arrows(self) -> None:
+        sb = self._picker_scroll.horizontalScrollBar()
+        scrollable = sb.maximum() > 2
+        self._pk_left_btn.setVisible(scrollable)
+        self._pk_right_btn.setVisible(scrollable)
+        if scrollable:
+            self._pk_left_btn.setEnabled(sb.value() > 0)
+            self._pk_right_btn.setEnabled(sb.value() < sb.maximum())
 
     def on_folder_changed(self) -> None:
         self._data_folder = self._mw.data_folder if self._mw else None
@@ -339,6 +394,7 @@ class SimilarPanel(QWidget):
         if self._data_folder is None or not (self._data_folder / "library.db").is_file():
             self._empty.setVisible(True)
             self._content.setVisible(False)
+            self._header.set_count("")
             return
 
         try:
@@ -347,12 +403,19 @@ class SimilarPanel(QWidget):
                 if len(all_faces) < 2:
                     self._empty.setVisible(True)
                     self._content.setVisible(False)
+                    self._header.set_count("")
                     return
 
-                persons_by_id = {p["id"]: p for p in db.get_all_persons()}
+                all_persons = db.get_all_persons()
+                p_labels = person_label_map(all_persons)
+                face_pid_map = {
+                    r["id"]: r["person_id"]
+                    for r in db._conn.execute(
+                        "SELECT id, person_id FROM faces WHERE det_score > 0"
+                    ).fetchall()
+                }
 
                 if self._query_face_id is None:
-                    # Pick highest-quality face from a visible person (or first embedded face)
                     best = max(all_faces, key=lambda f: f["quality"] or 0.0)
                     self._query_face_id = best["id"]
 
@@ -360,31 +423,41 @@ class SimilarPanel(QWidget):
                 if query_face is None or query_face["embedding"] is None:
                     self._empty.setVisible(True)
                     self._content.setVisible(False)
+                    self._header.set_count("")
                     return
 
-                # Populate face picker strip in sidebar mode
+                # Populate horizontally scrollable face picker strip
                 if self._mw is not None:
                     self._picker_section.setVisible(True)
                     candidates: List[Any] = []
-                    seen_p = set()
-                    for p in persons_by_id.values():
+                    seen_f = set()
+                    for p in all_persons:
                         if p["cover_face_id"]:
                             cf = db.get_face_by_id(p["cover_face_id"])
                             if cf and cf["embedding"] is not None:
-                                candidates.append((cf, p["display_name"] if p["name_is_user_set"] else "Unnamed"))
-                                seen_p.add(cf["id"])
-                        if len(candidates) >= 12:
+                                candidates.append((cf, p_labels.get(p["id"], "Unnamed")))
+                                seen_f.add(cf["id"])
+                        if len(candidates) >= 16:
                             break
                     for f in all_faces:
-                        if len(candidates) >= 12:
+                        if len(candidates) >= 16:
                             break
-                        if f["id"] not in seen_p:
-                            candidates.append((f, f"Face #{f['id']}"))
-                    if query_face["id"] not in {c[0]["id"] for c in candidates}:
-                        candidates.insert(0, (query_face, "Selected"))
-                    for cf, lbl in candidates[:10]:
+                        if f["id"] not in seen_f:
+                            pid = face_pid_map.get(f["id"])
+                            lbl = p_labels.get(pid, "Unassigned") if pid else "Unassigned"
+                            candidates.append((f, lbl))
+                            seen_f.add(f["id"])
+                    if query_face["id"] not in seen_f:
+                        pid = query_face["person_id"]
+                        lbl = p_labels.get(pid, "Selected") if pid else "Selected"
+                        candidates.insert(0, (query_face, lbl))
+
+                    for cf, lbl in candidates:
                         chip = _FacePickerChip(
-                            cf["id"], lbl, cf["thumb_path"], selected=(cf["id"] == self._query_face_id)
+                            cf["id"],
+                            lbl,
+                            cf["thumb_path"],
+                            selected=(cf["id"] == self._query_face_id),
                         )
                         chip.clicked.connect(self._select_query_face)
                         self._picker_chips.append(chip)
@@ -392,53 +465,53 @@ class SimilarPanel(QWidget):
                 else:
                     self._picker_section.setVisible(False)
 
-                # Query summary
-                q_person = persons_by_id.get(query_face["person_id"])
-                q_name = (
-                    q_person["display_name"]
-                    if q_person and q_person["name_is_user_set"]
-                    else ("Unnamed person" if q_person else "Unassigned face")
-                )
+                # Query summary using consistent naming scheme
+                q_pid = query_face["person_id"]
+                q_name = p_labels.get(q_pid, "Unassigned face") if q_pid else "Unassigned face"
                 self._query_avatar.set_person(query_face["thumb_path"], q_name)
                 self._query_name.setText(q_name)
                 self._query_image_id = query_face["image_id"]
-                self._query_meta.setText(
-                    f"Detection confidence {query_face['det_score']:.0%}"
-                )
 
-                # Run vectorized similarity search
+                # Vectorized similarity search filtered by sensible threshold
                 query_emb = FaceRecognizer.bytes_to_embedding(query_face["embedding"])
                 results = self._find_similar(query_emb, all_faces)
 
-                # Map face -> person label
+                # Map face -> consistent person label
                 face_person_map = {}
                 for row in db._conn.execute(
                     "SELECT id, person_id FROM faces WHERE det_score > 0"
                 ).fetchall():
                     pid = row["person_id"]
-                    p = persons_by_id.get(pid)
-                    if p:
-                        face_person_map[row["id"]] = (
-                            p["display_name"] if p["name_is_user_set"] else "Unnamed"
-                        )
-                    else:
-                        face_person_map[row["id"]] = "Unassigned"
+                    face_person_map[row["id"]] = (
+                        p_labels.get(pid, "Unassigned") if pid else "Unassigned"
+                    )
 
             self._empty.setVisible(False)
             self._content.setVisible(True)
 
-            for fid, sim, thumb, img_id in results:
-                tile = _SimilarResultTile(
-                    img_id, sim, thumb, face_person_map.get(fid, "Unassigned")
-                )
-                tile.clicked.connect(self._open_image_by_id)
-                self._result_tiles.append(tile)
-            self._relayout_picker()
-            self._relayout_results(force=True)
+            self._header.set_count(
+                f"{len(results)} close match{'' if len(results) == 1 else 'es'}"
+            )
+            if not results:
+                self._grid_container.setVisible(False)
+                self._no_matches_lbl.setVisible(True)
+            else:
+                self._no_matches_lbl.setVisible(False)
+                self._grid_container.setVisible(True)
+                for fid, sim, thumb, img_id in results:
+                    tile = _SimilarResultTile(
+                        img_id, sim, thumb, face_person_map.get(fid, "Unassigned")
+                    )
+                    tile.clicked.connect(self._open_image_by_id)
+                    self._result_tiles.append(tile)
+                self._relayout_results(force=True)
+
+            QTimer.singleShot(0, self._update_picker_arrows)
         except Exception:
             log.exception("Failed loading Similar faces")
             self._empty.setVisible(True)
             self._content.setVisible(False)
+            self._header.set_count("")
 
     def _select_query_face(self, face_id: int) -> None:
         self._query_face_id = face_id
@@ -482,28 +555,13 @@ class SimilarPanel(QWidget):
         return [
             (face_ids[i], float(sims[i]), thumb_paths[i], image_ids[i])
             for i in order
+            if float(sims[i]) >= MIN_SIMILARITY
         ]
-
-    def _relayout_picker(self) -> None:
-        if not self._picker_chips:
-            return
-        avail = max(280, self.width() - 48)
-        max_chips = max(3, (avail + 8) // 90)
-        sel_idx = next(
-            (i for i, ch in enumerate(self._picker_chips) if ch._face_id == self._query_face_id),
-            0,
-        )
-        shown = 0
-        for i, chip in enumerate(self._picker_chips):
-            keep = i == sel_idx or shown < max_chips - (1 if sel_idx >= max_chips else 0)
-            chip.setVisible(keep)
-            if keep:
-                shown += 1
 
     def _relayout_results(self, force: bool = False) -> None:
         if not self._result_tiles:
             return
-        avail = max(240, self._scroll.viewport().width())
+        avail = max(240, self._content.viewport().width())
         cols = max(2, (avail + 8) // (_RESULT_CELL_W + 8))
         if len(self._result_tiles) > cols and len(self._result_tiles) % cols == 1 and cols > 2:
             cols -= 1
@@ -517,8 +575,8 @@ class SimilarPanel(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._relayout_picker()
         self._relayout_results()
+        self._update_picker_arrows()
 
     def _clear_results(self) -> None:
         self._result_tiles.clear()
@@ -541,6 +599,16 @@ class SimilarPanel(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
-    def _on_theme_changed(self, _t: ThemeTokens) -> None:
+    def _apply_theme(self, t: ThemeTokens) -> None:
+        self._pk_left_btn.setIcon(get_icon("chevron_left", 15, t.text_secondary))
+        self._pk_right_btn.setIcon(get_icon("chevron_right", 15, t.text_secondary))
+        self._open_query_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; color: {t.text_secondary}; "
+            f"padding: 2px 4px; font-size: 13px; }}"
+            f"QPushButton:hover {{ color: {t.text_primary}; background-color: {t.bg_hover}; border-radius: 6px; }}"
+        )
+
+    def _on_theme_changed(self, t: ThemeTokens) -> None:
+        self._apply_theme(t)
         for chip in self._picker_chips:
             chip.set_selected(chip._face_id == self._query_face_id)

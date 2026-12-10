@@ -21,6 +21,7 @@ datas = [
 hiddenimports = [
     "PySide6.QtCore",
     "PySide6.QtGui",
+    "PySide6.QtSvg",
     "PySide6.QtWidgets",
     "cv2",
     "numpy",
@@ -47,11 +48,19 @@ hiddenimports = [
     "autosorter.core.export_worker",
     "autosorter.core.perf",
     "autosorter.app.main_window",
+    "autosorter.app.dashboard_page",
+    "autosorter.app.photos_page",
     "autosorter.app.people_panel",
-    "autosorter.app.photo_viewer",
-    "autosorter.app.similar_panel",
     "autosorter.app.albums_panel",
+    "autosorter.app.similar_panel",
+    "autosorter.app.export_page",
+    "autosorter.app.settings_page",
+    "autosorter.app.photo_viewer",
     "autosorter.app.photo_grid",
+    "autosorter.app.collections_store",
+    "autosorter.app.theme",
+    "autosorter.app.icons",
+    "autosorter.app.widgets",
 ]
 
 excludes = [

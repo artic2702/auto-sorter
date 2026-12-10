@@ -11,7 +11,7 @@ Includes:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, Iterable, Optional
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap, QPixmapCache
@@ -66,7 +66,7 @@ class ElidedLabel(QLabel):
 
     def sizeHint(self) -> QSize:
         fm = self.fontMetrics()
-        return QSize(min(360, fm.horizontalAdvance(self._full_text)), fm.height())
+        return QSize(min(420, fm.horizontalAdvance(self._full_text) + 12), fm.height())
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -194,6 +194,56 @@ class EmptyStateWidget(QWidget):
         if action_text is not None:
             self._action_btn.setText(action_text)
             self._action_btn.setVisible(bool(action_text))
+
+
+def person_label_map(persons: Iterable[Any]) -> Dict[int, str]:
+    """Return consistent display labels: user-set names or 'Unnamed 1', 'Unnamed 2'."""
+    labels: Dict[int, str] = {}
+    unnamed_seq = 1
+    for p in sorted(persons, key=lambda r: r["id"]):
+        if p["name_is_user_set"]:
+            labels[p["id"]] = p["display_name"]
+        else:
+            labels[p["id"]] = f"Unnamed {unnamed_seq}"
+            unnamed_seq += 1
+    return labels
+
+
+class PageHeader(QWidget):
+    """Shared page header bar with title, live count, and optional right-side actions."""
+
+    def __init__(
+        self,
+        title: str,
+        count_text: str = "",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(34)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(10)
+
+        self.title_lbl = QLabel(title)
+        self.title_lbl.setProperty("role", "pageTitle")
+        self._layout.addWidget(self.title_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        self.count_lbl = QLabel(count_text)
+        self.count_lbl.setProperty("role", "caption")
+        self.count_lbl.setVisible(bool(count_text))
+        self._layout.addWidget(self.count_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        self._layout.addStretch(1)
+
+    def set_title(self, text: str) -> None:
+        self.title_lbl.setText(text)
+
+    def set_count(self, text: str) -> None:
+        self.count_lbl.setText(text)
+        self.count_lbl.setVisible(bool(text))
+
+    def add_action(self, widget: QWidget) -> None:
+        self._layout.addWidget(widget, alignment=Qt.AlignmentFlag.AlignVCenter)
 
 
 class ToastBanner(QFrame):

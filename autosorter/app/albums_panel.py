@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
 from autosorter.app.icons import get_icon, get_icon_pixmap
 from autosorter.app.photo_grid import GRID_THUMB_SIZE, PhotoGridModel, PhotoGridView
 from autosorter.app.theme import ThemeTokens, get_theme_manager
-from autosorter.app.widgets import ElidedLabel, EmptyStateWidget
+from autosorter.app.widgets import ElidedLabel, EmptyStateWidget, PageHeader
 from autosorter.core.db import Database
 
 if TYPE_CHECKING:
@@ -309,6 +309,9 @@ class _AlbumTile(QFrame):
             title_row.addWidget(self._del_btn)
             self._action_btns = [self._rename_btn, self._del_btn]
             for b in self._action_btns:
+                sp = b.sizePolicy()
+                sp.setRetainSizeWhenHidden(True)
+                b.setSizePolicy(sp)
                 b.setVisible(False)
 
         layout.addLayout(title_row)
@@ -507,25 +510,18 @@ class AlbumsPanel(QWidget):
         overview = QWidget()
         ov_layout = QVBoxLayout(overview)
         ov_layout.setContentsMargins(18, 18, 18, 20)
-        ov_layout.setSpacing(14)
+        ov_layout.setSpacing(20)
 
-        hdr = QHBoxLayout()
-        hdr.setContentsMargins(6, 0, 6, 0)
-        hdr.setSpacing(10)
-        title = QLabel("Albums")
-        title.setProperty("role", "pageTitle")
-        hdr.addWidget(title)
-
-        self._count_lbl = QLabel("0 albums")
-        self._count_lbl.setProperty("role", "caption")
-        hdr.addWidget(self._count_lbl, alignment=Qt.AlignmentFlag.AlignBottom)
-        hdr.addStretch(1)
+        self._header = PageHeader("Albums", "0 albums")
+        self._header.setContentsMargins(6, 0, 6, 0)
+        self._count_lbl = self._header.count_lbl
 
         self._new_album_btn = QPushButton("New album")
         self._new_album_btn.setProperty("variant", "primary")
+        self._new_album_btn.setToolTip("Create a custom album")
         self._new_album_btn.clicked.connect(self._on_create_album)
-        hdr.addWidget(self._new_album_btn)
-        ov_layout.addLayout(hdr)
+        self._header.add_action(self._new_album_btn)
+        ov_layout.addWidget(self._header)
 
         self._empty = EmptyStateWidget(
             "No albums yet. Scan photos to generate smart albums or create a custom album.",
@@ -539,8 +535,8 @@ class AlbumsPanel(QWidget):
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll_body = QWidget()
         sb_lay = QVBoxLayout(self._scroll_body)
-        sb_lay.setContentsMargins(0, 0, 0, 0)
-        sb_lay.setSpacing(20)
+        sb_lay.setContentsMargins(0, 4, 0, 0)
+        sb_lay.setSpacing(22)
 
         # Smart albums section
         self._smart_sec = QWidget()
@@ -612,12 +608,37 @@ class AlbumsPanel(QWidget):
         self._detail_remove_btn.setVisible(False)
         self._detail_remove_btn.clicked.connect(self._remove_selected_from_custom_album)
         d_hdr.addWidget(self._detail_remove_btn)
+
+        self._detail_rename_btn = QPushButton("Rename")
+        self._detail_rename_btn.setToolTip("Rename this album")
+        self._detail_rename_btn.setVisible(False)
+        self._detail_rename_btn.clicked.connect(self._rename_current_detail_album)
+        d_hdr.addWidget(self._detail_rename_btn)
+
+        self._detail_delete_btn = QPushButton("Delete")
+        self._detail_delete_btn.setToolTip("Delete this album")
+        self._detail_delete_btn.setVisible(False)
+        self._detail_delete_btn.clicked.connect(self._delete_current_detail_album)
+        d_hdr.addWidget(self._detail_delete_btn)
         d_lay.addLayout(d_hdr)
+
+        self._detail_empty = EmptyStateWidget(
+            "No photos in this album yet. Add photos from Photos or Favorites.",
+            "Browse Photos",
+            max_text_width=460,
+        )
+        self._detail_empty.action_triggered.connect(
+            lambda: self._mw.navigate_to("photos") if self._mw else None
+        )
+        self._detail_empty.setVisible(False)
+        d_lay.addWidget(self._detail_empty, stretch=1)
 
         self._detail_photo_grid = PhotoGridView(thumb_size=GRID_THUMB_SIZE)
         self._detail_photo_grid.photo_activated.connect(self._on_detail_photo_activated)
         self._detail_photo_grid.favorite_toggled.connect(self._on_detail_fav_toggled)
         self._detail_photo_grid.selection_changed.connect(self._on_detail_selection_changed)
+        self._detail_photo_grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._detail_photo_grid.customContextMenuRequested.connect(self._on_detail_photo_menu)
         d_lay.addWidget(self._detail_photo_grid, stretch=1)
 
         self._detail_face_view = QListView()
@@ -667,6 +688,7 @@ class AlbumsPanel(QWidget):
         self._clear_tiles()
         if self._data_folder is None or not (self._data_folder / "library.db").is_file():
             self._count_lbl.setText("0 albums")
+            self._new_album_btn.setVisible(False)
             self._empty.setVisible(True)
             self._scroll.setVisible(False)
             return
@@ -722,6 +744,7 @@ class AlbumsPanel(QWidget):
 
         total = len(self._smart_tiles) + len(self._custom_tiles)
         self._count_lbl.setText(f"{total} album{'' if total == 1 else 's'}")
+        self._new_album_btn.setVisible(total > 0)
 
         if total == 0:
             self._empty.setVisible(True)
@@ -842,12 +865,24 @@ class AlbumsPanel(QWidget):
         noun = "face" if is_face else "photo"
         self._detail_count.setText(f"{n:,} {noun}{'' if n == 1 else 's'}")
 
+        is_custom = (kind == "custom")
+        self._detail_rename_btn.setVisible(is_custom)
+        self._detail_delete_btn.setVisible(is_custom)
+
         if is_face:
+            self._detail_empty.setVisible(False)
             self._detail_photo_grid.setVisible(False)
             self._detail_photo_grid.setModel(None)
             self._detail_face_view.setVisible(True)
             self._detail_face_view.setModel(_UnknownFacesModel(self._detail_rows))
+        elif n == 0:
+            self._detail_face_view.setVisible(False)
+            self._detail_face_view.setModel(None)
+            self._detail_photo_grid.setVisible(False)
+            self._detail_photo_grid.setModel(PhotoGridModel([], GRID_THUMB_SIZE))
+            self._detail_empty.setVisible(True)
         else:
+            self._detail_empty.setVisible(False)
             self._detail_face_view.setVisible(False)
             self._detail_face_view.setModel(None)
             self._detail_photo_grid.setVisible(True)
@@ -859,6 +894,79 @@ class AlbumsPanel(QWidget):
             )
 
         self._stack.setCurrentIndex(1)
+
+    def _rename_current_detail_album(self) -> None:
+        if self._detail_kind != "custom" or self._mw is None:
+            return
+        cur = self._detail_title.text()
+        self._on_rename_album(self._detail_key, cur)
+        alb = next(
+            (a for a in self._mw.collections_store.list_albums() if a["id"] == self._detail_key),
+            None,
+        )
+        if alb is not None:
+            self._detail_title.setText(alb["name"])
+
+    def _delete_current_detail_album(self) -> None:
+        if self._detail_kind != "custom" or self._mw is None:
+            return
+        aid = self._detail_key
+        name = self._detail_title.text()
+        self._show_overview()
+        self._on_delete_album(aid, name)
+
+    def _on_detail_photo_menu(self, pos) -> None:
+        idx = self._detail_photo_grid.indexAt(pos)
+        if not idx.isValid() or self._mw is None:
+            return
+        row = idx.data(Qt.ItemDataRole.UserRole)
+        if row is None:
+            return
+        store = self._mw.collections_store
+        is_fav = store.is_favorite(row)
+
+        menu = QMenu(self)
+        open_act = menu.addAction("Open")
+        fav_act = menu.addAction("Remove from favorites" if is_fav else "Add to favorites")
+
+        alb_menu = menu.addMenu("Add to album")
+        alb_actions = {}
+        for alb in store.list_albums():
+            if self._detail_kind == "custom" and alb["id"] == self._detail_key:
+                continue
+            alb_actions[alb_menu.addAction(alb["name"])] = alb["id"]
+        if alb_actions:
+            alb_menu.addSeparator()
+        new_alb_act = alb_menu.addAction("New album...")
+
+        rem_act = None
+        if self._detail_kind == "custom":
+            menu.addSeparator()
+            rem_act = menu.addAction("Remove from album")
+
+        chosen = menu.exec(self._detail_photo_grid.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen == open_act:
+            self._on_detail_photo_activated(row)
+        elif chosen == fav_act:
+            self._on_detail_fav_toggled(row)
+        elif chosen in alb_actions:
+            target_id = alb_actions[chosen]
+            store.add_to_album(target_id, [row])
+            self._mw._update_library_summary()
+            self._mw.show_toast("Added to album.")
+        elif chosen == new_alb_act:
+            name, ok = QInputDialog.getText(self, "New Album", "Album name:")
+            if ok and name.strip():
+                store.create_album(name.strip(), [row])
+                self._mw._update_library_summary()
+                self._mw.show_toast(f"Added to \"{name.strip()}\".")
+        elif rem_act is not None and chosen == rem_act:
+            store.remove_from_album(self._detail_key, [row])
+            self._open_album("custom", self._detail_key)
+            self._mw._update_library_summary()
+            self._mw.show_toast("Removed from album.")
 
     def _on_detail_photo_activated(self, row: Any) -> None:
         if self._mw:

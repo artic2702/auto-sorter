@@ -476,6 +476,52 @@ QProgressBar::chunk {{
     border-radius: 2px;
 }}
 
+/* ==== Radio Buttons & Checkboxes (neutral + single calm accent) ==== */
+QRadioButton, QCheckBox {{
+    spacing: 8px;
+    color: {t.text_primary};
+}}
+
+QRadioButton::indicator {{
+    width: 15px;
+    height: 15px;
+    border-radius: 8px;
+    border: 1px solid {t.border_control};
+    background-color: {t.bg_elevated};
+}}
+
+QRadioButton::indicator:hover {{
+    border-color: {t.accent};
+}}
+
+QRadioButton::indicator:checked {{
+    width: 9px;
+    height: 9px;
+    border-radius: 8px;
+    border: 4px solid {t.accent};
+    background-color: {t.text_on_accent};
+}}
+
+QCheckBox::indicator {{
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid {t.border_control};
+    background-color: {t.bg_elevated};
+}}
+
+QCheckBox::indicator:hover {{
+    border-color: {t.accent};
+}}
+
+QCheckBox::indicator:checked {{
+    width: 9px;
+    height: 9px;
+    border-radius: 4px;
+    border: 4px solid {t.accent};
+    background-color: {t.text_on_accent};
+}}
+
 /* ==== List Views ==== */
 QListView, QListWidget {{
     background-color: transparent;
@@ -490,6 +536,7 @@ QMenu {{
     border: 1px solid {t.border_control};
     border-radius: {RADIUS_SURFACE}px;
     padding: 4px;
+    font-size: {FONT_SIZE_BODY}px;
 }}
 
 QMenu::item {{

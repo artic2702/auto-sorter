@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 
 from autosorter.app.icons import get_icon
 from autosorter.app.theme import ThemeTokens, get_theme_manager
-from autosorter.app.widgets import AvatarLabel, ElidedLabel, EmptyStateWidget
+from autosorter.app.widgets import AvatarLabel, ElidedLabel, EmptyStateWidget, PageHeader
 from autosorter.core.db import Database
 
 if TYPE_CHECKING:
@@ -957,28 +957,17 @@ class PeoplePanel(QWidget):
         layout.setContentsMargins(24, 18, 24, 20)
         layout.setSpacing(14)
 
-        hdr = QHBoxLayout()
-        hdr.setContentsMargins(0, 0, 0, 0)
-        hdr.setSpacing(10)
-
-        title = QLabel("People")
-        title.setProperty("role", "pageTitle")
-        hdr.addWidget(title)
-
-        self._count_lbl = QLabel("0 people")
-        self._count_lbl.setProperty("role", "caption")
-        hdr.addWidget(self._count_lbl, alignment=Qt.AlignmentFlag.AlignBottom)
-
-        hdr.addStretch(1)
+        self._header = PageHeader("People", "0 people")
+        self._count_lbl = self._header.count_lbl
 
         self._hidden_toggle_btn = QPushButton("")
         self._hidden_toggle_btn.setProperty("variant", "link")
         self._hidden_toggle_btn.setProperty("edge", "right")
         self._hidden_toggle_btn.setVisible(False)
         self._hidden_toggle_btn.clicked.connect(self._toggle_show_hidden)
-        hdr.addWidget(self._hidden_toggle_btn)
+        self._header.add_action(self._hidden_toggle_btn)
 
-        layout.addLayout(hdr)
+        layout.addWidget(self._header)
 
         self._empty = EmptyStateWidget(
             "No people grouped yet. Scan your photo folder to detect and group faces.",

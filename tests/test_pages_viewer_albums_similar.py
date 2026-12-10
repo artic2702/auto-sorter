@@ -106,34 +106,40 @@ def test_photo_viewer_navigation_zoom_tags_info_and_favorite(tmp_path):
     app.processEvents()
 
     assert viewer._current_index == 0
+    assert viewer._pos_lbl.text() == "1 of 4"
     assert viewer._prev_btn.isEnabled() is False
     assert viewer._next_btn.isEnabled() is True
     assert viewer._zoom_mode == "fit"
-    assert viewer._zoom_lbl.text() == "Fit"
+    assert viewer._fit_btn.isChecked() is True
+    assert viewer._zoom_lbl.text().endswith("%")
 
-    # Arrow navigation
+    # Arrow navigation updates "N of M"
     QTest.keyClick(viewer, Qt.Key.Key_Right)
     app.processEvents()
     assert viewer._current_index == 1
+    assert viewer._pos_lbl.text() == "2 of 4"
     assert viewer._title_lbl.text() == img_paths[1].name
     assert viewer._prev_btn.isEnabled() is True
 
     QTest.keyClick(viewer, Qt.Key.Key_Left)
     app.processEvents()
     assert viewer._current_index == 0
+    assert viewer._pos_lbl.text() == "1 of 4"
 
     # Zoom in then reset Fit
     base_zoom = viewer._zoom_factor
     viewer._adjust_zoom(1.25)
     app.processEvents()
     assert viewer._zoom_mode == "custom"
+    assert viewer._fit_btn.isChecked() is False
     assert viewer._zoom_factor > base_zoom
     assert viewer._zoom_lbl.text().endswith("%")
 
     viewer._reset_zoom_fit()
     app.processEvents()
     assert viewer._zoom_mode == "fit"
-    assert viewer._zoom_lbl.text() == "Fit"
+    assert viewer._fit_btn.isChecked() is True
+    assert viewer._zoom_lbl.text().endswith("%")
 
     # Face tags toggle
     assert viewer._show_face_tags is True
@@ -143,15 +149,16 @@ def test_photo_viewer_navigation_zoom_tags_info_and_favorite(tmp_path):
     assert viewer._show_face_tags is False
     assert viewer._canvas._face_rects == []
 
-    # Info drawer toggle
+    # Info drawer toggle + clickable person button
     assert viewer._info_drawer.isVisible() is False
     viewer._info_btn.click()
     app.processEvents()
     assert viewer._info_drawer.isVisible() is True
     assert "640" in viewer._info_details_lbl.text()
+    assert viewer._info_people_lay.count() == 2
 
-    # Favorite toggle persists to CollectionsStore
-    viewer._toggle_favorite()
+    # Favorite toggle persists to CollectionsStore (via F key)
+    QTest.keyClick(viewer, Qt.Key.Key_F)
     app.processEvents()
     assert store.is_favorite(images[0]) is True
 
@@ -260,9 +267,8 @@ def test_similar_empty_ranked_results_and_query_switch(tmp_path):
     assert sim_page._empty.isVisible() is False
     assert sim_page._content.isVisible() is True
     assert len(sim_page._picker_chips) >= 2
-    assert len(sim_page._result_tiles) == 3  # 4 embedded faces minus query
 
-    # Selecting Alice's face (fid1) should put fid3 (~99.5% similar) at rank 0
+    # Selecting Alice's face (fid1) returns fid3 (~99.5%) and hides orthogonal 0% faces
     sim_page._select_query_face(fid1)
     app.processEvents()
     assert sim_page._query_name.text() == "Alice"
@@ -270,13 +276,15 @@ def test_similar_empty_ranked_results_and_query_switch(tmp_path):
         int(next(lbl.text() for lbl in t.findChildren(QLabel) if "% match" in lbl.text()).split("%")[0])
         for t in sim_page._result_tiles
     ]
-    assert sims == sorted(sims, reverse=True)
+    assert len(sims) == 1
     assert sims[0] > 95
 
-    # Switch query to Bob (fid2)
+    # Switch query to Bob (fid2) -> no close matches -> friendly empty match message
     sim_page._select_query_face(fid2)
     app.processEvents()
     assert sim_page._query_name.text() == "Bob"
+    assert len(sim_page._result_tiles) == 0
+    assert sim_page._no_matches_lbl.isVisible() is True
 
     win.close()
     app.processEvents()

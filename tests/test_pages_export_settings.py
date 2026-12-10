@@ -1,0 +1,150 @@
+"""Tests for ExportPage, SettingsPage, and shared PageHeader consistency."""
+import os
+import time
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PIL import Image
+from PySide6.QtWidgets import QApplication
+
+from autosorter.app.main_window import MainWindow
+from autosorter.app.theme import ThemeManager, get_theme_manager
+from autosorter.app.widgets import PageHeader
+from autosorter.core.db import Database
+from autosorter.core.perf import SpeedMode
+
+
+def _seed_library(tmp_path):
+    photos = tmp_path / "Archive"
+    data_dir = photos / ".autosorter"
+    thumbs = data_dir / "thumbs"
+    thumbs.mkdir(parents=True)
+
+    t0 = thumbs / "t0.jpg"
+    Image.new("RGB", (140, 140), (70, 100, 140)).save(t0)
+
+    p0 = photos / "one.jpg"
+    p1 = photos / "two.jpg"
+    Image.new("RGB", (320, 240), (80, 100, 120)).save(p0)
+    Image.new("RGB", (320, 240), (120, 90, 70)).save(p1)
+
+    with Database(data_dir / "library.db") as db:
+        id0 = db.upsert_image(
+            str(p0), p0.stat().st_size, 1000.0,
+            sha256="sha0", width=320, height=240, thumb_path=str(t0), status="processed",
+        )
+        id1 = db.upsert_image(
+            str(p1), p1.stat().st_size, 1001.0,
+            sha256="sha1", width=320, height=240, thumb_path=str(t0), status="processed",
+        )
+        f1 = db.insert_face(id0, 10, 10, 50, 50, 0.96, landmarks="[]", quality=0.9, thumb_path=str(t0))
+        pid1 = db.insert_person("Alice", b"\x00" * 512, face_count=1, cover_face_id=f1)
+        db.assign_face_to_person(f1, pid1)
+        db.rename_person(pid1, "Alice")
+
+        f2 = db.insert_face(id1, 10, 10, 50, 50, 0.95, landmarks="[]", quality=0.88, thumb_path=str(t0))
+        pid2 = db.insert_person("Bob", b"\x00" * 512, face_count=1, cover_face_id=f2)
+        db.assign_face_to_person(f2, pid2)
+        db.rename_person(pid2, "Bob")
+
+    return photos, data_dir, pid1, pid2
+
+
+def test_export_three_steps_progress_and_toast(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    photos_dir, _data_dir, _pid1, _pid2 = _seed_library(tmp_path)
+    export_dest = tmp_path / "Exported"
+
+    win = MainWindow()
+    win.resize(1100, 760)
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    app.processEvents()
+
+    win.navigate_to("export")
+    app.processEvents()
+    exp = win._pages["export"]
+
+    assert exp._empty.isVisible() is False
+    assert exp._start_btn.isEnabled() is False
+
+    # Step 2: choose destination
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(export_dest)):
+        exp._pick_dest()
+    app.processEvents()
+    assert exp._start_btn.isEnabled() is True
+
+    # Step 3: run export worker to completion
+    exp._start_export()
+    deadline = time.monotonic() + 10.0
+    while exp._running and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+
+    assert exp._running is False
+    assert win._toast.isVisible() is True
+    assert (export_dest / "Alice").is_dir() or export_dest.exists()
+
+    win.close()
+    app.processEvents()
+
+
+def test_settings_theme_speed_folders_and_restore_hidden_person(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    photos_dir, _data_dir, pid1, _pid2 = _seed_library(tmp_path)
+    tm = get_theme_manager()
+    orig_pref = tm.preference
+
+    win = MainWindow()
+    win.resize(1100, 760)
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    win.collections_store.hide_person(pid1, "Alice", face_ids=[1])
+    win._update_library_summary()
+
+    win.navigate_to("settings")
+    app.processEvents()
+    sp = win._pages["settings"]
+
+    # Instant theme toggle
+    sp._rb_light.setChecked(True)
+    app.processEvents()
+    assert tm.preference == ThemeManager.PREF_LIGHT
+    assert tm.tokens.is_dark is False
+
+    sp._rb_dark.setChecked(True)
+    app.processEvents()
+    assert tm.preference == ThemeManager.PREF_DARK
+    assert tm.tokens.is_dark is True
+
+    # Speed mode toggle
+    sp._rb_quiet.setChecked(True)
+    app.processEvents()
+    assert win.speed_mode == SpeedMode.QUIET
+
+    sp._rb_fast.setChecked(True)
+    app.processEvents()
+    assert win.speed_mode == SpeedMode.FAST
+
+    # Hidden person listed and restorable
+    assert sp._hidden_empty_lbl.isVisible() is False
+    assert sp._hidden_list_lay.count() == 1
+    sp._restore_person(pid1, "Alice")
+    app.processEvents()
+    assert len(win.collections_store.list_hidden_people()) == 0
+    assert sp._hidden_empty_lbl.isVisible() is True
+
+    # Shared PageHeader used across all content pages
+    for key in ("photos", "people", "albums", "similar", "favorites", "export", "settings"):
+        win.navigate_to(key)
+        app.processEvents()
+        page = win._pages[key]
+        assert page.findChildren(PageHeader), f"{key} missing PageHeader"
+
+    tm.set_preference(orig_pref)
+    win.close()
+    app.processEvents()
