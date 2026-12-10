@@ -47,6 +47,7 @@ class SettingsPage(QWidget):
         super().__init__(parent)
         self._mw = main_window
         self._build_ui()
+        get_theme_manager().theme_changed.connect(self._on_theme_changed)
         self.refresh()
 
     def _build_ui(self) -> None:
@@ -144,12 +145,14 @@ class SettingsPage(QWidget):
         s_folders.addWidget(h_folders)
 
         # Photo folder row
-        p_row = QHBoxLayout()
+        self._photo_row_w = QWidget()
+        p_row = QHBoxLayout(self._photo_row_w)
+        p_row.setContentsMargins(0, 0, 0, 0)
         p_row.setSpacing(12)
         p_title = QLabel("Photo folder")
         p_title.setMinimumWidth(100)
         p_row.addWidget(p_title)
-        self._photo_folder_lbl = ElidedLabel("Not selected")
+        self._photo_folder_lbl = ElidedLabel("Not selected", Qt.TextElideMode.ElideMiddle)
         self._photo_folder_lbl.setProperty("role", "secondary")
         self._photo_folder_lbl.setMaximumWidth(460)
         p_row.addWidget(self._photo_folder_lbl, stretch=1)
@@ -158,15 +161,19 @@ class SettingsPage(QWidget):
         self._change_photo_btn.clicked.connect(self._mw._pick_photo_folder)
         p_row.addWidget(self._change_photo_btn)
         p_row.addStretch(1)
-        s_folders.addLayout(p_row)
+        s_folders.addWidget(self._photo_row_w)
 
         # Data folder row
-        d_row = QHBoxLayout()
+        self._data_row_w = QWidget()
+        d_row = QHBoxLayout(self._data_row_w)
+        d_row.setContentsMargins(0, 0, 0, 0)
         d_row.setSpacing(12)
         d_title = QLabel("Data folder")
         d_title.setMinimumWidth(100)
         d_row.addWidget(d_title)
-        self._data_folder_lbl = ElidedLabel("Stored in .autosorter inside photo folder")
+        self._data_folder_lbl = ElidedLabel(
+            "Stored in .autosorter inside photo folder", Qt.TextElideMode.ElideMiddle
+        )
         self._data_folder_lbl.setProperty("role", "secondary")
         self._data_folder_lbl.setMaximumWidth(460)
         d_row.addWidget(self._data_folder_lbl, stretch=1)
@@ -175,7 +182,7 @@ class SettingsPage(QWidget):
         self._change_data_btn.clicked.connect(self._mw._pick_data_folder)
         d_row.addWidget(self._change_data_btn)
         d_row.addStretch(1)
-        s_folders.addLayout(d_row)
+        s_folders.addWidget(self._data_row_w)
 
         lay.addLayout(s_folders)
         lay.addWidget(_divider())
@@ -210,8 +217,7 @@ class SettingsPage(QWidget):
     def on_folder_changed(self) -> None:
         self.refresh()
 
-    def refresh(self) -> None:
-        # Sync theme radio
+    def _sync_theme_radios(self) -> None:
         pref = get_theme_manager().preference
         for rb, key in (
             (self._rb_system, ThemeManager.PREF_SYSTEM),
@@ -221,6 +227,12 @@ class SettingsPage(QWidget):
             rb.blockSignals(True)
             rb.setChecked(pref == key)
             rb.blockSignals(False)
+
+    def _on_theme_changed(self, _tokens) -> None:
+        self._sync_theme_radios()
+
+    def refresh(self) -> None:
+        self._sync_theme_radios()
 
         # Sync speed radio
         mode = self._mw.speed_mode
@@ -233,22 +245,26 @@ class SettingsPage(QWidget):
             rb.setChecked(mode == val)
             rb.blockSignals(False)
 
-        # Sync folders
+        # Sync folders with full path tooltips
         pf = self._mw.photo_folder
         df = self._mw.data_folder
         if pf is not None:
             self._photo_folder_lbl.setText(str(pf))
             self._photo_folder_lbl.setToolTip(str(pf))
+            self._photo_row_w.setToolTip(str(pf))
         else:
             self._photo_folder_lbl.setText("Not selected")
-            self._photo_folder_lbl.setToolTip("")
+            self._photo_folder_lbl.setToolTip("No photo folder selected")
+            self._photo_row_w.setToolTip("No photo folder selected")
 
         if df is not None:
             self._data_folder_lbl.setText(str(df))
             self._data_folder_lbl.setToolTip(str(df))
+            self._data_row_w.setToolTip(str(df))
         else:
             self._data_folder_lbl.setText("Stored in .autosorter inside photo folder")
             self._data_folder_lbl.setToolTip("")
+            self._data_row_w.setToolTip("")
 
         # Sync hidden people
         self._rebuild_hidden_people()
@@ -267,13 +283,17 @@ class SettingsPage(QWidget):
             pid = info.get("person_id")
             name = info.get("display_name") or f"Person #{pid}"
             row_w = QWidget()
-            row_w.setMaximumWidth(520)
             rl = QHBoxLayout(row_w)
             rl.setContentsMargins(0, 2, 0, 2)
-            rl.setSpacing(12)
+            rl.setSpacing(10)
 
             lbl = ElidedLabel(name)
-            rl.addWidget(lbl, stretch=1)
+            lbl.setSizePolicy(
+                lbl.sizePolicy().Policy.Maximum,
+                lbl.sizePolicy().Policy.Preferred,
+            )
+            lbl.setMaximumWidth(280)
+            rl.addWidget(lbl)
 
             btn = QPushButton("Restore")
             btn.setToolTip(f"Show {name} in People again")
@@ -281,6 +301,7 @@ class SettingsPage(QWidget):
                 lambda _=False, p_id=pid, nm=name: self._restore_person(p_id, nm)
             )
             rl.addWidget(btn)
+            rl.addStretch(1)
             self._hidden_list_lay.addWidget(row_w)
 
     def _set_theme(self, pref: str) -> None:

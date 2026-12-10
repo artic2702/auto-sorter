@@ -289,11 +289,13 @@ class ToastBanner(QFrame):
         kind: str = "info",
         duration_ms: int = 4000,
         undo_callback: Optional[Callable[[], None]] = None,
+        action_text: str = "Undo",
     ) -> None:
         t = get_theme_manager().tokens
         self._close_btn.setIcon(get_icon_pixmap("close", 14, t.text_secondary))
         self._msg.setText(message)
         self._undo_cb = undo_callback
+        self._undo_btn.setText(action_text)
         self._undo_btn.setVisible(undo_callback is not None)
 
         self.adjustSize()

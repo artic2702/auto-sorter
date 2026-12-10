@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import QByteArray, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QPixmapCache
@@ -42,10 +42,11 @@ from autosorter.app.theme import (
     get_theme_manager,
 )
 from autosorter.app.widgets import EmptyStateWidget, ToastBanner
-from autosorter.core.db import Database
 from autosorter.core.perf import SpeedMode
-from autosorter.core.pipeline_worker import PipelineWorker
 from autosorter.logging_setup import setup_logging
+
+if TYPE_CHECKING:
+    from autosorter.core.pipeline_worker import PipelineWorker
 
 log = logging.getLogger(__name__)
 
@@ -234,7 +235,7 @@ class MainWindow(QMainWindow):
         self._data_folder: Optional[Path] = None
         self._custom_data_folder: bool = False
         self._speed_mode: SpeedMode = self._load_speed_mode()
-        self._pipeline_worker: Optional[PipelineWorker] = None
+        self._pipeline_worker: Optional["PipelineWorker"] = None
         self._pipeline_running: bool = False
         self._current_stage_num: int = 0
         self._stage_start_time: float = 0.0
@@ -545,6 +546,8 @@ class MainWindow(QMainWindow):
         matches_people: List[Any] = []
         if db_path.is_file():
             try:
+                from autosorter.core.db import Database
+
                 with Database(db_path) as db:
                     for p in db.get_all_persons():
                         if self._collections.is_person_hidden(p["id"]):
@@ -699,6 +702,8 @@ class MainWindow(QMainWindow):
             return
 
         try:
+            from autosorter.core.db import Database
+
             with Database(db_path) as db:
                 state = db.get_pipeline_state()
                 all_images = db.get_all_images_with_thumbs()
@@ -760,6 +765,7 @@ class MainWindow(QMainWindow):
     def _start_pipeline(self) -> None:
         if self._photo_folder is None or self._data_folder is None or self._pipeline_running:
             return
+        from autosorter.core.pipeline_worker import PipelineWorker
 
         setup_logging(self._data_folder)
         self._pipeline_worker = PipelineWorker(
@@ -842,6 +848,8 @@ class MainWindow(QMainWindow):
             return
         self._last_live_refresh = now
         try:
+            from autosorter.core.db import Database
+
             with Database(db_path) as db:
                 state = db.get_pipeline_state()
                 all_images = db.get_all_images_with_thumbs()
@@ -929,6 +937,8 @@ class MainWindow(QMainWindow):
         db_path = self._data_folder / "library.db"
         if not db_path.is_file():
             return
+        from autosorter.core.db import Database
+
         with Database(db_path) as db:
             faces = db.get_faces_for_image(image_row["id"])
 
@@ -953,9 +963,14 @@ class MainWindow(QMainWindow):
         kind: str = "info",
         duration_ms: int = 4000,
         undo_callback: Optional[Callable[[], None]] = None,
+        action_text: str = "Undo",
     ) -> None:
         self._toast.show_message(
-            message, kind=kind, duration_ms=duration_ms, undo_callback=undo_callback
+            message,
+            kind=kind,
+            duration_ms=duration_ms,
+            undo_callback=undo_callback,
+            action_text=action_text,
         )
 
     # ==================================================================

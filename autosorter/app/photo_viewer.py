@@ -42,8 +42,6 @@ from PySide6.QtWidgets import (
 from autosorter.app.collections_store import CollectionsStore
 from autosorter.app.icons import get_icon
 from autosorter.app.widgets import ElidedLabel, person_label_map
-from autosorter.core.db import Database
-from autosorter.core.thumbnailer import _read_image_safe
 
 
 class _ViewerCanvas(QLabel):
@@ -285,7 +283,7 @@ class PhotoViewer(QWidget):
             "#ViewerInfoDrawer { background-color: #18181b; border-left: 1px solid rgba(255,255,255,0.08); }"
             "#ViewerInfoDrawer QLabel { color: #f3f3f4; background: transparent; border: none; }"
             "#ViewerInfoDrawer QPushButton { background: transparent; border: none; border-radius: 4px; "
-            "color: #60a5fa; text-align: left; padding: 3px 6px; font-size: 12px; }"
+            "color: #60a5fa; text-align: left; padding: 3px 6px 3px 0px; font-size: 12px; }"
             "#ViewerInfoDrawer QPushButton:hover { background-color: rgba(255,255,255,0.08); color: #93c5fd; }"
         )
         drawer_layout = QVBoxLayout(self._info_drawer)
@@ -336,6 +334,8 @@ class PhotoViewer(QWidget):
         if 0 <= self._current_index < len(self._image_list):
             return self._image_list[self._current_index]
         if self._data_folder and (self._data_folder / "library.db").is_file():
+            from autosorter.core.db import Database
+
             with Database(self._data_folder / "library.db") as db:
                 return db.get_image_by_path(self._image_path)
         return {"path": self._image_path, "sha256": None}
@@ -358,6 +358,8 @@ class PhotoViewer(QWidget):
 
         self._update_favorite_icon()
 
+        from autosorter.core.thumbnailer import _read_image_safe
+
         img = _read_image_safe(self._image_path)
         if img is None:
             self._raw_pixmap = None
@@ -375,6 +377,8 @@ class PhotoViewer(QWidget):
     def _refresh_faces_and_names(self) -> Tuple[list, dict]:
         names: dict = {}
         if self._data_folder and (self._data_folder / "library.db").is_file():
+            from autosorter.core.db import Database
+
             with Database(self._data_folder / "library.db") as db:
                 if 0 <= self._current_index < len(self._image_list):
                     img_id = self._image_list[self._current_index]["id"]
@@ -568,7 +572,7 @@ class PhotoViewer(QWidget):
                     self._info_people_lay.addWidget(btn)
                 else:
                     lbl = QLabel(label)
-                    lbl.setStyleSheet("font-size: 12px; color: #a8a8b0; padding: 2px 6px;")
+                    lbl.setStyleSheet("font-size: 12px; color: #a8a8b0; padding: 2px 6px 2px 0px;")
                     self._info_people_lay.addWidget(lbl)
 
     def _open_person_in_app(self, person_id: int) -> None:
@@ -607,6 +611,8 @@ class PhotoViewer(QWidget):
     def _on_face_clicked(self, face_row: dict, global_pos: QPoint) -> None:
         if not self._data_folder:
             return
+        from autosorter.core.db import Database
+
         face_id = face_row["id"]
         with Database(self._data_folder / "library.db") as db:
             fresh_face = db.get_face_by_id(face_id)
@@ -638,6 +644,8 @@ class PhotoViewer(QWidget):
 
             dialog = MoveFaceDialog(fresh_face["person_id"], self._data_folder, self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
+                from autosorter.core.db import Database
+
                 target_id, new_name = dialog.get_result()
                 with Database(self._data_folder / "library.db") as db:
                     if target_id == -1 and new_name:
@@ -648,12 +656,16 @@ class PhotoViewer(QWidget):
                 self._update_info_drawer()
                 self.changed.emit()
         elif action == unassign_act and unassign_act is not None:
+            from autosorter.core.db import Database
+
             with Database(self._data_folder / "library.db") as db:
                 db.unassign_face(face_id)
             self._render_pixmap()
             self._update_info_drawer()
             self.changed.emit()
         elif action == cover_act and cover_act is not None:
+            from autosorter.core.db import Database
+
             with Database(self._data_folder / "library.db") as db:
                 db.update_person_cover(fresh_face["person_id"], face_id)
             self.changed.emit()

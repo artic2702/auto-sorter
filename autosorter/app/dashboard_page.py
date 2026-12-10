@@ -40,7 +40,6 @@ from PySide6.QtWidgets import (
 from autosorter.app.photo_grid import PhotoGridModel, PhotoGridView
 from autosorter.app.theme import ThemeTokens, get_theme_manager
 from autosorter.app.widgets import AvatarLabel, ElidedLabel, EmptyStateWidget
-from autosorter.core.db import Database
 
 if TYPE_CHECKING:
     from autosorter.app.main_window import MainWindow
@@ -586,6 +585,8 @@ class DashboardPage(QWidget):
             return
 
         try:
+            from autosorter.core.db import Database
+
             with Database(data_folder / "library.db") as db:
                 all_images = db.get_all_images_with_thumbs()
                 all_persons = db.get_all_persons()

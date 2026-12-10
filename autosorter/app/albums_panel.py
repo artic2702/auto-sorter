@@ -915,13 +915,7 @@ class AlbumsPanel(QWidget):
         self._show_overview()
         self._on_delete_album(aid, name)
 
-    def _on_detail_photo_menu(self, pos) -> None:
-        idx = self._detail_photo_grid.indexAt(pos)
-        if not idx.isValid() or self._mw is None:
-            return
-        row = idx.data(Qt.ItemDataRole.UserRole)
-        if row is None:
-            return
+    def _build_detail_photo_menu(self, row: Any):
         store = self._mw.collections_store
         is_fav = store.is_favorite(row)
 
@@ -944,6 +938,19 @@ class AlbumsPanel(QWidget):
             menu.addSeparator()
             rem_act = menu.addAction("Remove from album")
 
+        return menu, open_act, fav_act, alb_actions, new_alb_act, rem_act
+
+    def _on_detail_photo_menu(self, pos) -> None:
+        idx = self._detail_photo_grid.indexAt(pos)
+        if not idx.isValid() or self._mw is None:
+            return
+        row = idx.data(Qt.ItemDataRole.UserRole)
+        if row is None:
+            return
+        store = self._mw.collections_store
+        menu, open_act, fav_act, alb_actions, new_alb_act, rem_act = (
+            self._build_detail_photo_menu(row)
+        )
         chosen = menu.exec(self._detail_photo_grid.viewport().mapToGlobal(pos))
         if chosen is None:
             return

@@ -14,6 +14,7 @@ REPO_ROOT = Path(SPECPATH).parent.resolve()
 
 datas = [
     (str(REPO_ROOT / "autosorter" / "models" / "*"), "autosorter/models"),
+    (str(REPO_ROOT / "autosorter" / "app" / "assets" / "*"), "autosorter/app/assets"),
     (str(REPO_ROOT / "autosorter" / "app.png"), "autosorter"),
     (str(REPO_ROOT / "packaging" / "app.ico"), "packaging"),
 ]

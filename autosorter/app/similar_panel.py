@@ -5,11 +5,11 @@ for a specific face from Photo Viewer.
 
 from __future__ import annotations
 
+from collections import Counter
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
 
-import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
@@ -32,8 +32,6 @@ from autosorter.app.widgets import (
     PageHeader,
     person_label_map,
 )
-from autosorter.core.db import Database
-from autosorter.core.face_embed import FaceRecognizer
 
 if TYPE_CHECKING:
     from autosorter.app.main_window import MainWindow
@@ -57,6 +55,8 @@ class _FacePickerChip(QFrame):
         label_text: str,
         thumb_path: Optional[str],
         selected: bool = False,
+        tooltip: str = "",
+        avatar_name: Optional[str] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -66,6 +66,8 @@ class _FacePickerChip(QFrame):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setFixedWidth(78)
+        if tooltip:
+            self.setToolTip(tooltip)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 5)
@@ -74,7 +76,7 @@ class _FacePickerChip(QFrame):
 
         self._avatar = AvatarLabel(46)
         self._avatar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._avatar.set_person(thumb_path, label_text)
+        self._avatar.set_person(thumb_path, avatar_name or label_text)
         lay.addWidget(self._avatar, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         lbl = ElidedLabel(label_text, Qt.TextElideMode.ElideRight)
@@ -139,7 +141,7 @@ class _SimilarResultTile(QFrame):
 
         get_theme_manager().theme_changed.connect(self._on_theme_changed)
 
-        pct = max(1, min(100, int(round(similarity * 100))))
+        pct = min(99, max(1, int(round(similarity * 100))))
         score_lbl = QLabel(f"{pct}% match")
         score_lbl.setStyleSheet("font-size: 13px; font-weight: 500;")
         score_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -398,6 +400,9 @@ class SimilarPanel(QWidget):
             return
 
         try:
+            from autosorter.core.db import Database
+            from autosorter.core.face_embed import FaceRecognizer
+
             with Database(self._data_folder / "library.db") as db:
                 all_faces = db.get_all_embeddings()
                 if len(all_faces) < 2:
@@ -413,6 +418,10 @@ class SimilarPanel(QWidget):
                     for r in db._conn.execute(
                         "SELECT id, person_id FROM faces WHERE det_score > 0"
                     ).fetchall()
+                }
+                img_meta = {
+                    r["id"]: (Path(r["path"]).name, r["taken_at"] or "")
+                    for r in db.get_all_images_with_thumbs()
                 }
 
                 if self._query_face_id is None:
@@ -452,12 +461,28 @@ class SimilarPanel(QWidget):
                         lbl = p_labels.get(pid, "Selected") if pid else "Selected"
                         candidates.insert(0, (query_face, lbl))
 
-                    for cf, lbl in candidates:
+                    counts = Counter(base_lbl for _f, base_lbl in candidates)
+                    seen_lbl: Counter = Counter()
+                    for cf, base_lbl in candidates:
+                        if counts[base_lbl] > 1:
+                            seen_lbl[base_lbl] += 1
+                            n = seen_lbl[base_lbl]
+                            disp = (
+                                f"{base_lbl} ({n})"
+                                if base_lbl[-1].isdigit()
+                                else f"{base_lbl} {n}"
+                            )
+                        else:
+                            disp = base_lbl
+                        fname, taken = img_meta.get(cf["image_id"], ("", ""))
+                        tip_parts = [p for p in (disp, fname, taken) if p]
                         chip = _FacePickerChip(
                             cf["id"],
-                            lbl,
+                            disp,
                             cf["thumb_path"],
                             selected=(cf["id"] == self._query_face_id),
+                            tooltip=" · ".join(tip_parts),
+                            avatar_name=base_lbl,
                         )
                         chip.clicked.connect(self._select_query_face)
                         self._picker_chips.append(chip)
@@ -474,7 +499,7 @@ class SimilarPanel(QWidget):
 
                 # Vectorized similarity search filtered by sensible threshold
                 query_emb = FaceRecognizer.bytes_to_embedding(query_face["embedding"])
-                results = self._find_similar(query_emb, all_faces)
+                results = self._find_similar(query_emb, query_face["image_id"], all_faces)
 
                 # Map face -> consistent person label
                 face_person_map = {}
@@ -524,6 +549,8 @@ class SimilarPanel(QWidget):
     def _open_image_by_id(self, image_id: int) -> None:
         if self._data_folder is None:
             return
+        from autosorter.core.db import Database
+
         with Database(self._data_folder / "library.db") as db:
             img = db.get_image_by_id(image_id)
             if not img:
@@ -538,7 +565,12 @@ class SimilarPanel(QWidget):
             v.show()
             self._viewers.append(v)
 
-    def _find_similar(self, query_emb: np.ndarray, all_faces: list) -> list:
+    def _find_similar(
+        self, query_emb: Any, query_image_id: int, all_faces: list
+    ) -> list:
+        import numpy as np
+        from autosorter.core.face_embed import FaceRecognizer
+
         face_ids, image_ids, thumb_paths, embeddings = [], [], [], []
         for f in all_faces:
             if f["id"] == self._query_face_id or f["embedding"] is None:
@@ -551,12 +583,19 @@ class SimilarPanel(QWidget):
             return []
         mat = np.stack(embeddings)
         sims = mat @ query_emb
-        order = np.argsort(sims)[::-1][:TOP_K]
-        return [
-            (face_ids[i], float(sims[i]), thumb_paths[i], image_ids[i])
-            for i in order
-            if float(sims[i]) >= MIN_SIMILARITY
-        ]
+        order = np.argsort(sims)[::-1]
+        out = []
+        for i in order:
+            sim = float(sims[i])
+            if sim < MIN_SIMILARITY:
+                break
+            # Skip near-identical / self-crop duplicate embeddings
+            if sim >= 0.999 or (image_ids[i] == query_image_id and sim >= 0.998):
+                continue
+            out.append((face_ids[i], sim, thumb_paths[i], image_ids[i]))
+            if len(out) >= TOP_K:
+                break
+        return out
 
     def _relayout_results(self, force: bool = False) -> None:
         if not self._result_tiles:

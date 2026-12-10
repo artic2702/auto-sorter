@@ -149,9 +149,24 @@ def test_photo_viewer_navigation_zoom_tags_info_and_favorite(tmp_path):
     assert viewer._show_face_tags is False
     assert viewer._canvas._face_rects == []
 
-    # Info drawer toggle + clickable person button
+    # Keyboard zoom (+/-), I for Info, F for Favorite, Esc to close
+    zoom_fit = viewer._zoom_factor
+    QTest.keyClick(viewer, Qt.Key.Key_Plus)
+    app.processEvents()
+    assert viewer._zoom_mode == "custom"
+    assert viewer._zoom_factor > zoom_fit
+
+    QTest.keyClick(viewer, Qt.Key.Key_Minus)
+    app.processEvents()
+    assert viewer._zoom_factor < zoom_fit * 1.25
+
+    QTest.keyClick(viewer, Qt.Key.Key_0)
+    app.processEvents()
+    assert viewer._zoom_mode == "fit"
+
+    # Info drawer toggle via I key + clickable person button
     assert viewer._info_drawer.isVisible() is False
-    viewer._info_btn.click()
+    QTest.keyClick(viewer, Qt.Key.Key_I)
     app.processEvents()
     assert viewer._info_drawer.isVisible() is True
     assert "640" in viewer._info_details_lbl.text()
@@ -162,8 +177,10 @@ def test_photo_viewer_navigation_zoom_tags_info_and_favorite(tmp_path):
     app.processEvents()
     assert store.is_favorite(images[0]) is True
 
-    viewer.close()
+    # Esc closes viewer
+    QTest.keyClick(viewer, Qt.Key.Key_Escape)
     app.processEvents()
+    assert viewer.isVisible() is False
 
 
 def test_albums_smart_custom_crud_undo_and_inline_detail(tmp_path):
@@ -217,6 +234,18 @@ def test_albums_smart_custom_crud_undo_and_inline_detail(tmp_path):
     albums_page._open_album("custom", aid)
     app.processEvents()
     assert albums_page._detail_photo_grid.model().rowCount() == 1
+
+    # Detail photo right-click menu: Open, Favorite, Add to album, Remove from album (never Cut/Copy/Paste)
+    row0 = albums_page._detail_photo_grid.model().index(0).data(Qt.ItemDataRole.UserRole)
+    menu, *_rest = albums_page._build_detail_photo_menu(row0)
+    captured_actions = [a.text() for a in menu.actions() if a.text()]
+    assert "Open" in captured_actions
+    assert any("favorites" in t.lower() for t in captured_actions)
+    assert "Add to album" in captured_actions
+    assert "Remove from album" in captured_actions
+    assert not any(bad in captured_actions for bad in ("Cut", "Copy", "Paste"))
+    menu.deleteLater()
+
     albums_page._show_overview()
 
     with patch("PySide6.QtWidgets.QInputDialog.getText", return_value=("Summer 2025", True)):
@@ -277,7 +306,11 @@ def test_similar_empty_ranked_results_and_query_switch(tmp_path):
         for t in sim_page._result_tiles
     ]
     assert len(sims) == 1
-    assert sims[0] > 95
+    assert 95 < sims[0] <= 99
+
+    # Picker disambiguates duplicate person names (e.g. "Alice 1", "Alice 2")
+    chip_labels = [ch.findChildren(QLabel)[1].fullText() for ch in sim_page._picker_chips]
+    assert len(chip_labels) == len(set(chip_labels))
 
     # Switch query to Bob (fid2) -> no close matches -> friendly empty match message
     sim_page._select_query_face(fid2)

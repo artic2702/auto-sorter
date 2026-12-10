@@ -1,6 +1,6 @@
 """
 Export page — 3 quiet steps (What to export, Where, Go) with background progress,
-cancellation, and a completion toast.
+X of Y counter, Cancel button, plain-language errors, and an Open folder toast.
 """
 
 from __future__ import annotations
@@ -9,7 +9,8 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -28,11 +29,10 @@ from PySide6.QtWidgets import (
 )
 
 from autosorter.app.widgets import ElidedLabel, EmptyStateWidget, PageHeader, person_label_map
-from autosorter.core.db import Database
-from autosorter.core.export_worker import ExportWorker
 
 if TYPE_CHECKING:
     from autosorter.app.main_window import MainWindow
+    from autosorter.core.export_worker import ExportWorker
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +46,17 @@ def _divider() -> QFrame:
     return d
 
 
+def _friendly_export_error(raw: str) -> str:
+    low = (raw or "").lower()
+    if "permission" in low or "access is denied" in low:
+        return "Cannot write to that folder. Choose another folder or check folder permissions."
+    if "space" in low or "disk full" in low:
+        return "Not enough free disk space in the destination folder."
+    if "not found" in low or "no such file" in low:
+        return "The photo or destination folder could not be found."
+    return "Could not complete the export. Please verify the destination folder and try again."
+
+
 class ExportPage(QWidget):
     """Three-step offline library exporter."""
 
@@ -53,8 +64,9 @@ class ExportPage(QWidget):
         super().__init__(parent)
         self._mw = main_window
         self._dest_folder: Optional[Path] = None
-        self._worker: Optional[ExportWorker] = None
+        self._worker: Optional["ExportWorker"] = None
         self._running = False
+        self._total_available = 0
 
         self._build_ui()
         self.refresh()
@@ -164,7 +176,9 @@ class ExportPage(QWidget):
 
         dest_row = QHBoxLayout()
         dest_row.setSpacing(12)
-        self._dest_lbl = ElidedLabel("No destination folder chosen")
+        self._dest_lbl = ElidedLabel(
+            "No destination folder chosen", Qt.TextElideMode.ElideMiddle
+        )
         self._dest_lbl.setProperty("role", "secondary")
         self._dest_lbl.setMaximumWidth(480)
         dest_row.addWidget(self._dest_lbl, stretch=1)
@@ -190,10 +204,19 @@ class ExportPage(QWidget):
         self._summary_lbl.setProperty("role", "secondary")
         s3.addWidget(self._summary_lbl)
 
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(12)
         self._progress = QProgressBar()
-        self._progress.setMaximumWidth(520)
+        self._progress.setMaximumWidth(440)
         self._progress.setVisible(False)
-        s3.addWidget(self._progress)
+        prog_row.addWidget(self._progress, stretch=1)
+
+        self._progress_count_lbl = QLabel("")
+        self._progress_count_lbl.setProperty("role", "caption")
+        self._progress_count_lbl.setVisible(False)
+        prog_row.addWidget(self._progress_count_lbl)
+        prog_row.addStretch(1)
+        s3.addLayout(prog_row)
 
         self._progress_detail = ElidedLabel("")
         self._progress_detail.setProperty("role", "caption")
@@ -233,6 +256,7 @@ class ExportPage(QWidget):
     def refresh(self) -> None:
         data_folder = self._mw.data_folder
         if data_folder is None or not (data_folder / "library.db").is_file():
+            self._total_available = 0
             self._empty.setVisible(True)
             self._scroll.setVisible(False)
             self._header.set_count("")
@@ -241,12 +265,15 @@ class ExportPage(QWidget):
         persons: list = []
         img_count = 0
         try:
+            from autosorter.core.db import Database
+
             with Database(data_folder / "library.db") as db:
                 img_count = len(db.get_all_images_with_thumbs())
                 persons = db.get_all_persons()
         except Exception:
             log.exception("Failed loading Export page data")
 
+        self._total_available = img_count
         if img_count == 0:
             self._empty.setVisible(True)
             self._scroll.setVisible(False)
@@ -257,7 +284,6 @@ class ExportPage(QWidget):
         self._scroll.setVisible(True)
         self._header.set_count(f"{img_count:,} photo{'' if img_count == 1 else 's'} available")
 
-        # Populate checkable people list using consistent naming scheme
         visible_persons, _ = self._mw.collections_store.filter_visible_persons(persons)
         labels = person_label_map(visible_persons)
         self._people_list.blockSignals(True)
@@ -272,6 +298,41 @@ class ExportPage(QWidget):
         self._people_list.blockSignals(False)
 
         self._update_controls()
+
+    def _estimate_export_count(self) -> int:
+        data_folder = self._mw.data_folder
+        if data_folder is None or not (data_folder / "library.db").is_file():
+            return 0
+        if self._rb_all_people.isChecked() and (
+            self._cb_group.isChecked() or self._cb_unknown.isChecked() or self._cb_docs.isChecked()
+        ):
+            return self._total_available
+        try:
+            from autosorter.core.db import Database
+
+            image_ids = set()
+            with Database(data_folder / "library.db") as db:
+                pids = self._selected_person_ids()
+                if pids is None:
+                    for p in db.get_all_persons():
+                        for row in db.get_images_for_person(p["id"]):
+                            image_ids.add(row["id"])
+                else:
+                    for pid in pids:
+                        for row in db.get_images_for_person(pid):
+                            image_ids.add(row["id"])
+                if self._cb_group.isChecked():
+                    for row in db.get_group_photos():
+                        image_ids.add(row["id"])
+                if self._cb_unknown.isChecked():
+                    for row in db.get_unknown_faces():
+                        image_ids.add(row["image_id"])
+                if self._cb_docs.isChecked():
+                    for row in db.get_text_and_docs():
+                        image_ids.add(row["id"])
+            return len(image_ids)
+        except Exception:
+            return self._total_available
 
     # ==================================================================
     # Controls & Export Worker
@@ -333,15 +394,28 @@ class ExportPage(QWidget):
             valid_sel = has_people or has_extras
         else:
             valid_sel = True
+
         self._start_btn.setEnabled(has_dest and valid_sel)
+        if not has_dest:
+            self._summary_lbl.setText("Choose a destination folder above, then start exporting.")
+        elif not valid_sel:
+            self._summary_lbl.setText("Select at least one person or folder to export.")
+        else:
+            n = self._estimate_export_count()
+            self._summary_lbl.setText(
+                f"Ready to export {n:,} photo{'' if n == 1 else 's'} to {self._dest_folder.name}"
+            )
 
     def _start_export(self) -> None:
         if self._running or self._dest_folder is None or self._mw.data_folder is None:
             return
+        from autosorter.core.export_worker import ExportWorker
 
         self._running = True
         self._progress.setRange(0, 0)
         self._progress.setVisible(True)
+        self._progress_count_lbl.setText("")
+        self._progress_count_lbl.setVisible(True)
         self._progress_detail.setText("Preparing export...")
         self._progress_detail.setVisible(True)
         self._summary_lbl.setText(f"Exporting to {self._dest_folder.name}...")
@@ -364,38 +438,58 @@ class ExportPage(QWidget):
         if self._worker is not None:
             self._worker.cancel()
             self._cancel_btn.setEnabled(False)
-            self._progress_detail.setText("Cancelling after current file...")
+            self._progress_detail.setText("Stopping after current file...")
 
     def _on_progress(self, done: int, total: int, detail: str) -> None:
         if total > 0:
             self._progress.setRange(0, total)
             self._progress.setValue(done)
-        self._progress_detail.setText(detail or f"Exported {done} of {total} files")
+            self._progress_count_lbl.setText(f"{done:,} of {total:,}")
+        else:
+            self._progress_count_lbl.setText(f"{done:,}")
+        if detail:
+            self._progress_detail.setText(detail)
 
     def _on_finished(self, result: dict) -> None:
         self._running = False
         self._progress.setVisible(False)
+        self._progress_count_lbl.setVisible(False)
         self._progress_detail.setVisible(False)
         self._cleanup_worker()
         self._update_controls()
 
         copied = int(result.get("files_copied", 0))
-        dest_name = self._dest_folder.name if self._dest_folder else "destination"
+        dest_path = self._dest_folder
+        dest_name = dest_path.name if dest_path else "destination"
         if result.get("cancelled"):
-            self._summary_lbl.setText(f"Export cancelled ({copied} file(s) copied).")
+            self._summary_lbl.setText(f"Export cancelled ({copied:,} file(s) copied).")
             self._mw.show_toast("Export cancelled.")
         else:
-            self._summary_lbl.setText(f"Export complete — {copied:,} file(s) saved to {dest_name}.")
-            self._mw.show_toast(f"Exported {copied:,} file(s) to \"{dest_name}\".")
+            self._summary_lbl.setText(
+                f"Export complete — {copied:,} file(s) saved to {dest_name}."
+            )
+            open_cb = (
+                (lambda p=dest_path: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p))))
+                if dest_path is not None
+                else None
+            )
+            self._mw.show_toast(
+                f"Exported {copied:,} file(s) to \"{dest_name}\".",
+                duration_ms=6000,
+                undo_callback=open_cb,
+                action_text="Open folder",
+            )
 
     def _on_error(self, message: str) -> None:
         self._running = False
         self._progress.setVisible(False)
+        self._progress_count_lbl.setVisible(False)
         self._progress_detail.setVisible(False)
         self._cleanup_worker()
         self._update_controls()
-        self._summary_lbl.setText(f"Export stopped: {message}")
-        self._mw.show_toast(f"Export failed: {message}", kind="error")
+        friendly = _friendly_export_error(message)
+        self._summary_lbl.setText(friendly)
+        self._mw.show_toast(friendly, kind="error", duration_ms=6000)
 
     def _cleanup_worker(self) -> None:
         if self._worker is not None:

@@ -8,6 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PIL import Image
 from PySide6.QtWidgets import QApplication
 
+from autosorter.app.export_page import _friendly_export_error
 from autosorter.app.main_window import MainWindow
 from autosorter.app.theme import ThemeManager, get_theme_manager
 from autosorter.app.widgets import PageHeader
@@ -70,13 +71,27 @@ def test_export_three_steps_progress_and_toast(tmp_path):
     assert exp._empty.isVisible() is False
     assert exp._start_btn.isEnabled() is False
 
-    # Step 2: choose destination
+    # Step 1: toggling "Selected people only" shows people picker
+    assert exp._people_box.isVisible() is False
+    exp._rb_selected_people.setChecked(True)
+    app.processEvents()
+    assert exp._people_box.isVisible() is True
+    exp._rb_all_people.setChecked(True)
+    app.processEvents()
+
+    # Step 2: choose destination -> Step 3 summary updates to Ready to export N photos
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(export_dest)):
         exp._pick_dest()
     app.processEvents()
     assert exp._start_btn.isEnabled() is True
+    assert "Ready to export" in exp._summary_lbl.text()
+    assert export_dest.name in exp._summary_lbl.text()
+    assert exp._dest_lbl.toolTip() == str(export_dest)
 
-    # Step 3: run export worker to completion
+    # Plain-language error formatting
+    assert "permissions" in _friendly_export_error("PermissionError: [Errno 13]").lower()
+
+    # Step 3: run export worker to completion -> Open folder toast
     exp._start_export()
     deadline = time.monotonic() + 10.0
     while exp._running and time.monotonic() < deadline:
@@ -86,6 +101,8 @@ def test_export_three_steps_progress_and_toast(tmp_path):
 
     assert exp._running is False
     assert win._toast.isVisible() is True
+    assert win._toast._undo_btn.isVisible() is True
+    assert win._toast._undo_btn.text() == "Open folder"
     assert (export_dest / "Alice").is_dir() or export_dest.exists()
 
     win.close()
@@ -99,6 +116,7 @@ def test_settings_theme_speed_folders_and_restore_hidden_person(tmp_path):
     orig_pref = tm.preference
 
     win = MainWindow()
+    orig_speed = win.speed_mode
     win.resize(1100, 760)
     win.show()
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
@@ -110,7 +128,12 @@ def test_settings_theme_speed_folders_and_restore_hidden_person(tmp_path):
     app.processEvents()
     sp = win._pages["settings"]
 
-    # Instant theme toggle
+    # External theme changes sync the Settings radio buttons automatically
+    tm.set_preference(ThemeManager.PREF_DARK)
+    app.processEvents()
+    assert sp._rb_dark.isChecked() is True
+    assert sp._rb_light.isChecked() is False
+
     sp._rb_light.setChecked(True)
     app.processEvents()
     assert tm.preference == ThemeManager.PREF_LIGHT
@@ -130,6 +153,9 @@ def test_settings_theme_speed_folders_and_restore_hidden_person(tmp_path):
     app.processEvents()
     assert win.speed_mode == SpeedMode.FAST
 
+    # Folder rows keep full-path tooltips
+    assert sp._photo_row_w.toolTip() == str(photos_dir)
+
     # Hidden person listed and restorable
     assert sp._hidden_empty_lbl.isVisible() is False
     assert sp._hidden_list_lay.count() == 1
@@ -145,6 +171,8 @@ def test_settings_theme_speed_folders_and_restore_hidden_person(tmp_path):
         page = win._pages[key]
         assert page.findChildren(PageHeader), f"{key} missing PageHeader"
 
+    # Restore original preferences so pytest never dirties user QSettings
+    win.set_speed_mode(orig_speed)
     tm.set_preference(orig_pref)
     win.close()
     app.processEvents()

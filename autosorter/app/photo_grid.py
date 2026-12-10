@@ -13,14 +13,24 @@ from __future__ import annotations
 from typing import Any, Optional, Sequence, Set
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap, QPixmapCache
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QImageReader,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPixmapCache,
+)
 from PySide6.QtWidgets import QFrame, QListView, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QWidget
 
 from autosorter.app.icons import get_icon_pixmap
 from autosorter.app.theme import get_theme_manager
 
-# Set 64 MB cache for thumbnails once at module import (64 * 1024 KB)
-QPixmapCache.setCacheLimit(64 * 1024)
+# Cap thumbnail cache at 20 MB so full-library scrolling stays under low-end RAM limits
+QPixmapCache.setCacheLimit(20 * 1024)
 
 GRID_THUMB_SIZE = 156
 GRID_GAP = 4
@@ -192,17 +202,35 @@ class PhotoGridDelegate(QStyledItemDelegate):
         if pm is not None and not pm.isNull():
             return pm
 
-        raw = QPixmap(str(thumb_path))
-        if raw.isNull():
-            return None
-        scaled = raw.scaled(
-            target,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        cx = max(0, (scaled.width() - target.width()) // 2)
-        cy = max(0, (scaled.height() - target.height()) // 2)
-        cropped = scaled.copy(QRect(cx, cy, target.width(), target.height()))
+        reader = QImageReader(str(thumb_path))
+        reader.setAutoTransform(True)
+        src_sz = reader.size()
+        if src_sz.isValid() and src_sz.width() > 0 and src_sz.height() > 0:
+            scaled_sz = src_sz.scaled(
+                target, Qt.AspectRatioMode.KeepAspectRatioByExpanding
+            )
+            reader.setScaledSize(scaled_sz)
+            img = reader.read()
+            if img.isNull():
+                return None
+            cx = max(0, (img.width() - target.width()) // 2)
+            cy = max(0, (img.height() - target.height()) // 2)
+            cropped = QPixmap.fromImage(
+                img.copy(QRect(cx, cy, target.width(), target.height()))
+            )
+        else:
+            raw = QPixmap(str(thumb_path))
+            if raw.isNull():
+                return None
+            scaled = raw.scaled(
+                target,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            cx = max(0, (scaled.width() - target.width()) // 2)
+            cy = max(0, (scaled.height() - target.height()) // 2)
+            cropped = scaled.copy(QRect(cx, cy, target.width(), target.height()))
+
         QPixmapCache.insert(key, cropped)
         return cropped
 
