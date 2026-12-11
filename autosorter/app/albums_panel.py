@@ -9,8 +9,8 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap, QPixmapCache
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt, Signal
+from PySide6.QtGui import QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QListView,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -31,14 +30,17 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
-    QStyle,
-    QStyledItemDelegate,
-    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 
 from autosorter.app.icons import get_icon, get_icon_pixmap
+from autosorter.app.people_panel import (
+    MoveFaceDialog,
+    SelectableFaceView,
+    bulk_reassign_faces,
+    recheck_unassigned_faces,
+)
 from autosorter.app.photo_grid import GRID_THUMB_SIZE, PhotoGridModel, PhotoGridView
 from autosorter.app.theme import ThemeTokens, get_theme_manager
 from autosorter.app.widgets import ElidedLabel, EmptyStateWidget, PageHeader
@@ -412,7 +414,7 @@ class _AlbumTile(QFrame):
 
 
 # ======================================================================
-# Unknown Faces Virtualized Grid (for Unassigned Faces smart album)
+# Unknown Faces Model (for Unassigned Faces smart album)
 # ======================================================================
 
 class _UnknownFacesModel(QAbstractListModel):
@@ -429,48 +431,6 @@ class _UnknownFacesModel(QAbstractListModel):
         if role == Qt.ItemDataRole.UserRole:
             return self._rows[index.row()]
         return None
-
-
-class _UnknownFaceDelegate(QStyledItemDelegate):
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self._ts = 132
-
-    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
-        return QSize(self._ts + 6, self._ts + 6)
-
-    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = option.rect.adjusted(0, 0, -6, -6)
-        row = index.data(Qt.ItemDataRole.UserRole)
-        thumb = row["thumb_path"] if row is not None else None
-        t = get_theme_manager().tokens
-
-        path = QPainterPath()
-        path.addRoundedRect(rect, 8, 8)
-        painter.setClipPath(path)
-
-        pm = None
-        if thumb:
-            key = f"unk_face:{rect.width()}:{thumb}"
-            pm = QPixmapCache.find(key)
-            if pm is None or pm.isNull():
-                raw = QPixmap(str(thumb))
-                if not raw.isNull():
-                    pm = raw.scaled(
-                        rect.size(),
-                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                    QPixmapCache.insert(key, pm)
-        if pm is not None and not pm.isNull():
-            painter.drawPixmap(rect, pm)
-        else:
-            painter.fillRect(rect, QColor(t.bg_hover))
-        if option.state & QStyle.StateFlag.State_MouseOver:
-            painter.fillRect(rect, QColor(0, 0, 0, 35))
-        painter.restore()
 
 
 # ======================================================================
@@ -579,6 +539,7 @@ class AlbumsPanel(QWidget):
 
         # Page 1: Inline Album Detail
         detail = QWidget()
+        self._detail_page = detail
         d_lay = QVBoxLayout(detail)
         d_lay.setContentsMargins(24, 18, 24, 20)
         d_lay.setSpacing(14)
@@ -604,6 +565,19 @@ class AlbumsPanel(QWidget):
         d_hdr.addWidget(self._detail_count, alignment=Qt.AlignmentFlag.AlignBaseline)
         d_hdr.addStretch(1)
 
+        self._detail_select_btn = QPushButton("Select")
+        self._detail_select_btn.setCheckable(True)
+        self._detail_select_btn.setToolTip("Select multiple faces to shift to a person")
+        self._detail_select_btn.setVisible(False)
+        self._detail_select_btn.toggled.connect(self._on_detail_select_toggled)
+        d_hdr.addWidget(self._detail_select_btn)
+
+        self._detail_recheck_btn = QPushButton("Recheck")
+        self._detail_recheck_btn.setToolTip("Match unassigned faces against existing people")
+        self._detail_recheck_btn.setVisible(False)
+        self._detail_recheck_btn.clicked.connect(self._on_recheck_unknown_clicked)
+        d_hdr.addWidget(self._detail_recheck_btn)
+
         self._detail_remove_btn = QPushButton("Remove selected")
         self._detail_remove_btn.setVisible(False)
         self._detail_remove_btn.clicked.connect(self._remove_selected_from_custom_album)
@@ -627,9 +601,7 @@ class AlbumsPanel(QWidget):
             "Browse Photos",
             max_text_width=460,
         )
-        self._detail_empty.action_triggered.connect(
-            lambda: self._mw.navigate_to("photos") if self._mw else None
-        )
+        self._detail_empty.action_triggered.connect(self._on_detail_empty_action)
         self._detail_empty.setVisible(False)
         d_lay.addWidget(self._detail_empty, stretch=1)
 
@@ -641,20 +613,49 @@ class AlbumsPanel(QWidget):
         self._detail_photo_grid.customContextMenuRequested.connect(self._on_detail_photo_menu)
         d_lay.addWidget(self._detail_photo_grid, stretch=1)
 
-        self._detail_face_view = QListView()
-        self._detail_face_view.setViewMode(QListView.ViewMode.IconMode)
-        self._detail_face_view.setResizeMode(QListView.ResizeMode.Adjust)
-        self._detail_face_view.setUniformItemSizes(True)
-        self._detail_face_view.setMovement(QListView.Movement.Static)
-        self._detail_face_view.setFrameShape(QFrame.Shape.NoFrame)
-        self._detail_face_view.setMouseTracking(True)
-        self._detail_face_view.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._detail_face_view.setItemDelegate(_UnknownFaceDelegate(self._detail_face_view))
-        self._detail_face_view.clicked.connect(self._on_unknown_face_clicked)
+        self._detail_face_view = SelectableFaceView(
+            detail, open_on_single_click=True, thumb_size=132
+        )
+        self._detail_face_view.setGridSize(QSize(138, 138))
+        self._detail_face_view.setStyleSheet("QListView { background: transparent; border: none; outline: none; }")
+        self._detail_face_view.face_activated.connect(self._on_unknown_face_clicked)
+        self._detail_face_view.selection_changed.connect(self._on_face_selection_changed)
         self._detail_face_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._detail_face_view.customContextMenuRequested.connect(self._on_unknown_face_menu)
         self._detail_face_view.setVisible(False)
         d_lay.addWidget(self._detail_face_view, stretch=1)
+
+        # Floating multi-select action bar for Unassigned Faces
+        self._face_action_bar = QFrame(detail)
+        self._face_action_bar.setProperty("surface", "toast")
+        self._face_action_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        fbar_lay = QHBoxLayout(self._face_action_bar)
+        fbar_lay.setContentsMargins(14, 8, 14, 8)
+        fbar_lay.setSpacing(8)
+
+        self._face_sel_lbl = QLabel("0 selected")
+        self._face_sel_lbl.setProperty("role", "sectionTitle")
+        fbar_lay.addWidget(self._face_sel_lbl)
+
+        fbar_lay.addSpacing(6)
+
+        self._face_all_btn = QPushButton("Select all")
+        self._face_all_btn.setProperty("variant", "link")
+        self._face_all_btn.clicked.connect(self._detail_face_view.select_all_faces)
+        fbar_lay.addWidget(self._face_all_btn)
+
+        self._face_shift_btn = QPushButton("Shift to person...")
+        self._face_shift_btn.setProperty("variant", "primary")
+        self._face_shift_btn.clicked.connect(self._on_bulk_shift_unknown)
+        fbar_lay.addWidget(self._face_shift_btn)
+
+        self._face_clear_btn = QPushButton("Clear")
+        self._face_clear_btn.setProperty("variant", "link")
+        self._face_clear_btn.setProperty("edge", "right")
+        self._face_clear_btn.clicked.connect(self._clear_face_selection)
+        fbar_lay.addWidget(self._face_clear_btn)
+
+        self._face_action_bar.hide()
 
         self._stack.addWidget(detail)
 
@@ -668,6 +669,7 @@ class AlbumsPanel(QWidget):
         self.refresh()
 
     def on_hide(self) -> None:
+        self._clear_face_selection()
         self._clear_tiles()
         self._detail_photo_grid.setModel(None)
         self._detail_face_view.setModel(None)
@@ -679,10 +681,12 @@ class AlbumsPanel(QWidget):
         self.load_albums()
 
     def _show_overview(self) -> None:
+        self._clear_face_selection()
         self._detail_photo_grid.setModel(None)
         self._detail_face_view.setModel(None)
         self._detail_rows = []
         self._stack.setCurrentIndex(0)
+        self.load_albums()
 
     def load_albums(self) -> None:
         self._clear_tiles()
@@ -775,6 +779,8 @@ class AlbumsPanel(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._relayout_tiles()
+        if self._face_action_bar.isVisible():
+            self._position_face_action_bar()
 
     def _clear_tiles(self) -> None:
         self._smart_tiles.clear()
@@ -835,6 +841,7 @@ class AlbumsPanel(QWidget):
         self._detail_kind = kind
         self._detail_key = key
         self._detail_remove_btn.setVisible(False)
+        self._clear_face_selection()
 
         with Database(self._data_folder / "library.db") as db:
             if kind == "smart" and key == "group":
@@ -868,18 +875,36 @@ class AlbumsPanel(QWidget):
         is_custom = (kind == "custom")
         self._detail_rename_btn.setVisible(is_custom)
         self._detail_delete_btn.setVisible(is_custom)
+        self._detail_select_btn.setVisible(is_face)
+        self._detail_select_btn.setEnabled(n > 0)
+        self._detail_recheck_btn.setVisible(is_face)
+        self._detail_recheck_btn.setEnabled(n > 0)
 
-        if is_face:
+        if is_face and n > 0:
             self._detail_empty.setVisible(False)
             self._detail_photo_grid.setVisible(False)
             self._detail_photo_grid.setModel(None)
             self._detail_face_view.setVisible(True)
             self._detail_face_view.setModel(_UnknownFacesModel(self._detail_rows))
+        elif is_face and n == 0:
+            self._detail_face_view.setVisible(False)
+            self._detail_face_view.setModel(None)
+            self._detail_photo_grid.setVisible(False)
+            self._detail_photo_grid.setModel(PhotoGridModel([], GRID_THUMB_SIZE))
+            self._detail_empty.set_content(
+                "All unassigned faces have been matched or assigned.",
+                "Back to Albums",
+            )
+            self._detail_empty.setVisible(True)
         elif n == 0:
             self._detail_face_view.setVisible(False)
             self._detail_face_view.setModel(None)
             self._detail_photo_grid.setVisible(False)
             self._detail_photo_grid.setModel(PhotoGridModel([], GRID_THUMB_SIZE))
+            self._detail_empty.set_content(
+                "No photos in this album yet. Add photos from Photos or Favorites.",
+                "Browse Photos",
+            )
             self._detail_empty.setVisible(True)
         else:
             self._detail_empty.setVisible(False)
@@ -894,6 +919,12 @@ class AlbumsPanel(QWidget):
             )
 
         self._stack.setCurrentIndex(1)
+
+    def _on_detail_empty_action(self) -> None:
+        if self._detail_kind == "smart" and self._detail_key == "unknown":
+            self._show_overview()
+        elif self._mw is not None:
+            self._mw.navigate_to("photos")
 
     def _rename_current_detail_album(self) -> None:
         if self._detail_kind != "custom" or self._mw is None:
@@ -1000,8 +1031,86 @@ class AlbumsPanel(QWidget):
         self._open_album("custom", self._detail_key)
         self._mw._update_library_summary()
 
-    def _on_unknown_face_clicked(self, index: QModelIndex) -> None:
-        face = index.data(Qt.ItemDataRole.UserRole)
+    def _on_detail_select_toggled(self, checked: bool) -> None:
+        self._detail_face_view.set_selection_mode(checked)
+        self._update_face_action_bar()
+
+    def _on_face_selection_changed(self, _count: int) -> None:
+        self._update_face_action_bar()
+
+    def _clear_face_selection(self) -> None:
+        self._detail_select_btn.setChecked(False)
+        self._detail_face_view.set_selection_mode(False)
+        self._face_action_bar.hide()
+
+    def _update_face_action_bar(self) -> None:
+        if not self._detail_face_view.isVisible():
+            self._face_action_bar.hide()
+            return
+        sel = self._detail_face_view.selected_faces()
+        count = len(sel)
+        if count == 0:
+            self._face_action_bar.hide()
+            return
+        self._face_sel_lbl.setText(f"{count} selected")
+        self._face_all_btn.setVisible(count < len(self._detail_rows))
+        self._position_face_action_bar()
+        self._face_action_bar.show()
+        self._face_action_bar.raise_()
+
+    def _position_face_action_bar(self) -> None:
+        self._face_action_bar.adjustSize()
+        pw = self._detail_page.width() or self.width()
+        ph = self._detail_page.height() or self.height()
+        w = min(pw - 48, max(340, self._face_action_bar.sizeHint().width()))
+        h = self._face_action_bar.sizeHint().height()
+        self._face_action_bar.setFixedWidth(w)
+        x = max(24, (pw - w) // 2)
+        y = max(24, ph - h - 20)
+        self._face_action_bar.move(x, y)
+
+    def _on_bulk_shift_unknown(self) -> None:
+        if self._data_folder is None:
+            return
+        sel = self._detail_face_view.selected_faces()
+        if not sel:
+            return
+        face_ids = [int(f["id"]) for f in sel]
+        dialog = MoveFaceDialog(None, self._data_folder, self, face_count=len(face_ids))
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            target_id, new_name = dialog.get_result()
+            moved, dest_name = bulk_reassign_faces(
+                self._data_folder, face_ids, target_id, new_name
+            )
+            if moved > 0:
+                self._open_album("smart", "unknown")
+                if self._mw:
+                    self._mw._update_library_summary()
+                    noun = "face" if moved == 1 else "faces"
+                    self._mw.show_toast(f"Shifted {moved} {noun} to \"{dest_name}\".")
+
+    def _on_recheck_unknown_clicked(self) -> None:
+        if self._data_folder is None:
+            return
+        summary = recheck_unassigned_faces(self._data_folder)
+        if not summary:
+            QMessageBox.information(
+                self,
+                "Recheck Complete",
+                "No remaining unassigned faces matched existing people.",
+            )
+            return
+        self._open_album("smart", "unknown")
+        if self._mw:
+            self._mw._update_library_summary()
+        lines = [
+            f"Moved {cnt} face{'s' if cnt != 1 else ''} to {name}"
+            for name, cnt in summary.items()
+        ]
+        QMessageBox.information(self, "Matched Faces", "\n".join(lines))
+
+    def _on_unknown_face_clicked(self, item: Any) -> None:
+        face = item.data(Qt.ItemDataRole.UserRole) if isinstance(item, QModelIndex) else item
         if face is None or self._data_folder is None:
             return
         with Database(self._data_folder / "library.db") as db:
@@ -1016,23 +1125,30 @@ class AlbumsPanel(QWidget):
         face = idx.data(Qt.ItemDataRole.UserRole)
         if face is None:
             return
+        selected = self._detail_face_view.selected_faces()
+        multi_selected = len(selected) > 1 and any(f["id"] == face["id"] for f in selected)
+
         menu = QMenu(self)
+        shift_multi_act = None
+        if multi_selected:
+            shift_multi_act = menu.addAction(f"Shift {len(selected)} selected to person...")
+            menu.addSeparator()
         view_act = menu.addAction("View full photo")
         assign_act = menu.addAction("Assign to person...")
         act = menu.exec(self._detail_face_view.viewport().mapToGlobal(pos))
-        if act == view_act:
+        if shift_multi_act is not None and act == shift_multi_act:
+            self._on_bulk_shift_unknown()
+        elif act == view_act:
             self._on_unknown_face_clicked(idx)
         elif act == assign_act:
-            from autosorter.app.people_panel import MoveFaceDialog
-
             dialog = MoveFaceDialog(None, self._data_folder, self)
             if dialog.exec() == QDialog.DialogCode.Accepted:
                 target_id, new_name = dialog.get_result()
-                with Database(self._data_folder / "library.db") as db:
-                    if target_id == -1 and new_name:
-                        db.create_person_for_face(face["id"], new_name)
-                    elif target_id and target_id > 0:
-                        db.reassign_face(face["id"], target_id)
+                moved, dest_name = bulk_reassign_faces(
+                    self._data_folder, [face["id"]], target_id, new_name
+                )
                 self._open_album("smart", "unknown")
                 if self._mw:
                     self._mw._update_library_summary()
+                    if moved > 0:
+                        self._mw.show_toast(f"Shifted 1 face to \"{dest_name}\".")

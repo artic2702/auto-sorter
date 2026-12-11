@@ -323,3 +323,188 @@ def test_similar_empty_ranked_results_and_query_switch(tmp_path):
 
     win.close()
     app.processEvents()
+
+
+def test_photo_viewer_zoom_pan_centers_and_moves(tmp_path):
+    from PySide6.QtCore import QPoint, QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    app = QApplication.instance() or QApplication([])
+    photos_dir, data_dir, _img_paths, _fids = _seed_library(tmp_path)
+    store = CollectionsStore(data_dir)
+    with Database(data_dir / "library.db") as db:
+        images = list(db.get_all_images_with_thumbs())
+        faces = [f for f in db.get_faces_for_image(images[0]["id"]) if f["det_score"] >= 0]
+
+    viewer = PhotoViewer(
+        images[0]["path"],
+        faces,
+        data_folder=data_dir,
+        image_list=images,
+        collections_store=store,
+    )
+    viewer.resize(640, 480)
+    viewer.show()
+    app.processEvents()
+
+    # Zoom in past viewport size (4x of 640x480 = 2560x1920)
+    for _ in range(6):
+        QTest.keyClick(viewer, Qt.Key.Key_Plus)
+    app.processEvents()
+
+    hbar = viewer._scroll.horizontalScrollBar()
+    vbar = viewer._scroll.verticalScrollBar()
+    assert hbar.maximum() > 100
+    assert vbar.maximum() > 100
+    # Zoom starts centered (never stuck at right/bottom corner or 0)
+    assert 0 < hbar.value() < hbar.maximum()
+    assert 0 < vbar.value() < vbar.maximum()
+    assert viewer._canvas._can_pan is True
+
+    # Mouse click-and-drag pans left/right and up/down
+    mid_x = hbar.value()
+    mid_y = vbar.value()
+    canvas = viewer._canvas
+    c_center = canvas.rect().center()
+    g_start = canvas.mapToGlobal(c_center)
+    g_move = g_start + QPoint(-60, -40)
+
+    p_ev = QMouseEvent(
+        QMouseEvent.Type.MouseButtonPress,
+        QPointF(c_center),
+        QPointF(g_start),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    m_ev = QMouseEvent(
+        QMouseEvent.Type.MouseMove,
+        QPointF(c_center + QPoint(-60, -40)),
+        QPointF(g_move),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    r_ev = QMouseEvent(
+        QMouseEvent.Type.MouseButtonRelease,
+        QPointF(c_center + QPoint(-60, -40)),
+        QPointF(g_move),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    canvas.mousePressEvent(p_ev)
+    canvas.mouseMoveEvent(m_ev)
+    canvas.mouseReleaseEvent(r_ev)
+    app.processEvents()
+
+    assert hbar.value() > mid_x
+    assert vbar.value() > mid_y
+
+    # Shift+Left moves back left without switching photo
+    before_left = hbar.value()
+    QTest.keyClick(viewer, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier)
+    app.processEvents()
+    assert hbar.value() < before_left
+    assert viewer._current_index == 0
+
+    # Fit (0) resets scrollbars
+    QTest.keyClick(viewer, Qt.Key.Key_0)
+    app.processEvents()
+    assert viewer._zoom_mode == "fit"
+    assert hbar.value() == 0
+    assert vbar.value() == 0
+
+    viewer.close()
+    app.processEvents()
+
+
+def test_albums_unassigned_recheck_and_multi_select_shift(tmp_path):
+    from PIL import Image as PILImage
+
+    app = QApplication.instance() or QApplication([])
+    photos_dir, data_dir, _img_paths, _fids = _seed_library(tmp_path)
+
+    # Add 2 more photos with unassigned faces:
+    # - u_match matches Alice (_unit_vec(0, noise=0.05))
+    # - u_other_1 and u_other_2 are distinct faces to multi-select & shift to Bob
+    with Database(data_dir / "library.db") as db:
+        persons = {p["display_name"]: p["id"] for p in db.get_all_persons()}
+        alice_id = persons["Alice"]
+        bob_id = persons["Bob"]
+        t0 = str(data_dir / "thumbs" / "t0.jpg")
+        for idx, (fname, emb) in enumerate(
+            [
+                ("photo_u1.jpg", _unit_vec(0, noise=0.05)),
+                ("photo_u2.jpg", _unit_vec(12)),
+                ("photo_u3.jpg", _unit_vec(15)),
+            ],
+            start=10,
+        ):
+            p = photos_dir / fname
+            PILImage.new("RGB", (640, 480), (90, 90, 90)).save(p)
+            iid = db.upsert_image(
+                str(p),
+                p.stat().st_size,
+                2000.0 + idx,
+                sha256=f"sha_{idx}",
+                width=640,
+                height=480,
+                thumb_path=t0,
+                status="processed",
+            )
+            fid = db.insert_face(iid, 50, 50, 90, 90, 0.95, landmarks="[]", quality=0.9, thumb_path=t0)
+            db.update_embedding(fid, emb)
+
+    win = MainWindow()
+    win.resize(1100, 760)
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    win.navigate_to("albums")
+    app.processEvents()
+
+    albums_page = win._pages["albums"]
+    albums_page._open_album("smart", "unknown")
+    app.processEvents()
+
+    assert albums_page._detail_recheck_btn.isVisible() is True
+    assert albums_page._detail_select_btn.isVisible() is True
+    assert albums_page._detail_face_view.model().rowCount() == 4
+
+    # Recheck matches u_match -> Alice
+    with patch("PySide6.QtWidgets.QMessageBox.information"):
+        albums_page._on_recheck_unknown_clicked()
+    app.processEvents()
+    assert albums_page._detail_face_view.model().rowCount() == 3
+
+    with Database(data_dir / "library.db") as db:
+        assert len(db.get_faces_for_person(alice_id)) == 3
+
+    # Multi-select remaining unassigned faces and shift 2 of them at once to Bob
+    albums_page._detail_select_btn.setChecked(True)
+    app.processEvents()
+    model = albums_page._detail_face_view.model()
+    sel_model = albums_page._detail_face_view.selectionModel()
+    sel_model.select(model.index(0), sel_model.SelectionFlag.Select)
+    sel_model.select(model.index(1), sel_model.SelectionFlag.Select)
+    app.processEvents()
+
+    assert len(albums_page._detail_face_view.selected_faces()) == 2
+    assert albums_page._face_action_bar.isVisible() is True
+
+    with patch("autosorter.app.albums_panel.MoveFaceDialog") as mock_dlg:
+        from PySide6.QtWidgets import QDialog
+
+        inst = mock_dlg.return_value
+        inst.exec.return_value = QDialog.DialogCode.Accepted
+        inst.get_result.return_value = (bob_id, None)
+        albums_page._on_bulk_shift_unknown()
+    app.processEvents()
+
+    assert albums_page._detail_face_view.model().rowCount() == 1
+    with Database(data_dir / "library.db") as db:
+        assert len(db.get_faces_for_person(bob_id)) == 3
+
+    win.close()
+    app.processEvents()

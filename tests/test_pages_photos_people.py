@@ -163,3 +163,87 @@ def test_people_grid_inline_rename_hide_undo_and_detail(tmp_path):
 
     win.close()
     app.processEvents()
+
+
+def test_person_detail_multi_select_shift_and_unassign(tmp_path):
+    from PIL import Image as PILImage
+    from PySide6.QtWidgets import QDialog
+
+    app = QApplication.instance() or QApplication([])
+    photos_dir, pid1, pid2 = _seed_library(tmp_path)
+    data_dir = photos_dir / ".autosorter"
+
+    # Give pid1 2 extra faces so it has 3 faces total
+    t0 = str(data_dir / "thumbs" / "t0.jpg")
+    with Database(data_dir / "library.db") as db:
+        for i in range(2, 4):
+            p = photos_dir / f"extra_{i}.jpg"
+            PILImage.new("RGB", (320, 240), (60, 80, 100)).save(p)
+            iid = db.upsert_image(
+                str(p),
+                p.stat().st_size,
+                1500.0 + i,
+                sha256=f"extra_sha_{i}",
+                width=320,
+                height=240,
+                thumb_path=t0,
+                status="processed",
+            )
+            fid = db.insert_face(iid, 20, 20, 60, 60, 0.95, landmarks="[]", quality=0.9, thumb_path=t0)
+            db.update_embedding(fid, b"\x00" * 512)
+            db.assign_face_to_person(fid, pid1)
+        db.recompute_person_centroid(pid1)
+
+    win = MainWindow()
+    win.resize(1080, 720)
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    win.navigate_to("people")
+    app.processEvents()
+
+    people_page = win._pages["people"]
+    people_page.open_person(pid1)
+    app.processEvents()
+
+    detail = people_page._detail_view
+    assert detail._face_view.model().rowCount() == 3
+    assert detail._select_btn.isVisible() is True
+
+    # Toggle Select mode and choose 2 faces to shift to Alice (pid2)
+    detail._select_btn.setChecked(True)
+    app.processEvents()
+    model = detail._face_view.model()
+    sel_model = detail._face_view.selectionModel()
+    sel_model.select(model.index(0), sel_model.SelectionFlag.Select)
+    sel_model.select(model.index(1), sel_model.SelectionFlag.Select)
+    app.processEvents()
+
+    assert len(detail._face_view.selected_faces()) == 2
+    assert detail._action_bar.isVisible() is True
+
+    with patch("autosorter.app.people_panel.MoveFaceDialog") as mock_dlg:
+        inst = mock_dlg.return_value
+        inst.exec.return_value = QDialog.DialogCode.Accepted
+        inst.get_result.return_value = (pid2, None)
+        detail._on_bulk_shift()
+    app.processEvents()
+
+    assert detail._face_view.model().rowCount() == 1
+    assert detail._action_bar.isVisible() is False
+    with Database(data_dir / "library.db") as db:
+        assert len(db.get_faces_for_person(pid2)) == 3
+
+    # Bulk unassign remaining face from pid1 -> moves to Unassigned Faces
+    detail._select_btn.setChecked(True)
+    sel_model = detail._face_view.selectionModel()
+    sel_model.select(detail._face_view.model().index(0), sel_model.SelectionFlag.Select)
+    app.processEvents()
+    detail._on_bulk_unassign()
+    app.processEvents()
+
+    with Database(data_dir / "library.db") as db:
+        assert len(db.get_unknown_faces()) == 1
+
+    win.close()
+    app.processEvents()

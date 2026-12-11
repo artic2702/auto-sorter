@@ -5,12 +5,32 @@ and inline Person Detail view with virtualized face grid & correction menu.
 
 from __future__ import annotations
 
+from collections import defaultdict
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPixmapCache
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QItemSelection,
+    QModelIndex,
+    QRect,
+    QSize,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QImageReader,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QPixmapCache,
+)
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -36,7 +56,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from autosorter.app.icons import get_icon
+from autosorter.app.icons import get_icon, get_icon_pixmap
 from autosorter.app.theme import ThemeTokens, get_theme_manager
 from autosorter.app.widgets import (
     AvatarLabel,
@@ -354,22 +374,185 @@ class MergePersonDialog(QDialog):
         return self._selected_target_id
 
 
+def bulk_reassign_faces(
+    data_folder: Path,
+    face_ids: Sequence[int],
+    target_person_id: Optional[int],
+    new_person_name: Optional[str] = None,
+) -> tuple[int, str]:
+    """Shift one or more faces to an existing person or newly created person."""
+    unique_ids = list(dict.fromkeys(int(fid) for fid in face_ids if fid is not None))
+    if not unique_ids:
+        return 0, ""
+
+    with Database(data_folder / "library.db") as db:
+        old_pids = set()
+        for fid in unique_ids:
+            row = db.get_face_by_id(fid)
+            if row and row["person_id"] is not None:
+                old_pids.add(int(row["person_id"]))
+
+        if target_person_id == -1 and new_person_name and new_person_name.strip():
+            clean_name = new_person_name.strip()
+            dest_pid = db.create_person_for_face(unique_ids[0], clean_name)
+            db.rename_person(dest_pid, clean_name)
+            remaining = unique_ids[1:]
+        elif target_person_id is not None and target_person_id > 0:
+            dest_pid = int(target_person_id)
+            remaining = unique_ids
+        else:
+            return 0, ""
+
+        if remaining:
+            placeholders = ",".join("?" for _ in remaining)
+            db._conn.execute(
+                f"UPDATE faces SET person_id = ?, assign_source = 'user', assign_conf = 1.0 "
+                f"WHERE id IN ({placeholders})",
+                [dest_pid, *remaining],
+            )
+            db._commit()
+
+        for pid in ({dest_pid} | old_pids):
+            db.recompute_person_centroid(pid)
+
+        dest_row = db.get_person_by_id(dest_pid)
+        dest_name = dest_row["display_name"] if dest_row else "Person"
+    return len(unique_ids), dest_name
+
+
+def bulk_unassign_faces(data_folder: Path, face_ids: Sequence[int]) -> int:
+    """Move selected faces out of their assigned person back to Unassigned Faces."""
+    unique_ids = list(dict.fromkeys(int(fid) for fid in face_ids if fid is not None))
+    if not unique_ids:
+        return 0
+
+    with Database(data_folder / "library.db") as db:
+        old_pids = set()
+        for fid in unique_ids:
+            row = db.get_face_by_id(fid)
+            if row and row["person_id"] is not None:
+                old_pids.add(int(row["person_id"]))
+
+        placeholders = ",".join("?" for _ in unique_ids)
+        db._conn.execute(
+            f"UPDATE faces SET person_id = NULL, assign_source = 'user', assign_conf = NULL "
+            f"WHERE id IN ({placeholders})",
+            unique_ids,
+        )
+        db._commit()
+        for pid in old_pids:
+            db.recompute_person_centroid(pid)
+    return len(unique_ids)
+
+
+def recheck_unassigned_faces(
+    data_folder: Path,
+    min_sim: float = 0.48,
+    strong_sim: float = 0.55,
+    top_k: int = 5,
+    min_top_k: float = 0.44,
+    min_margin: float = 0.02,
+) -> Dict[str, int]:
+    """Match unassigned faces against existing people using centroid & top-K checks."""
+    import numpy as np
+
+    from autosorter.core.cluster import pick_cover_faces
+    from autosorter.core.face_embed import FaceRecognizer
+
+    with Database(data_folder / "library.db") as db:
+        unknown_faces = db.get_unknown_faces()
+        persons = [p for p in db.get_all_persons() if p["centroid"]]
+        if not unknown_faces or not persons:
+            return {}
+
+        labels = person_label_map(db.get_all_persons())
+        person_centroids: Dict[int, Any] = {}
+        person_members: Dict[int, List[Any]] = {}
+        person_images: Dict[int, set] = {}
+
+        for p in persons:
+            pid = int(p["id"])
+            c = FaceRecognizer.bytes_to_embedding(p["centroid"])
+            person_centroids[pid] = c
+            p_faces = db.get_faces_for_person(pid)
+            members = [
+                FaceRecognizer.bytes_to_embedding(f["embedding"])
+                for f in p_faces
+                if f["embedding"] is not None
+            ]
+            person_members[pid] = members if members else [c]
+            person_images[pid] = {int(f["image_id"]) for f in p_faces}
+
+        moved_counts: Dict[str, int] = defaultdict(int)
+        affected_pids: set[int] = set()
+
+        with db.transaction():
+            for face in unknown_faces:
+                if not face["embedding"]:
+                    continue
+                emb = FaceRecognizer.bytes_to_embedding(face["embedding"])
+                img_id = int(face["image_id"])
+
+                candidates: List[tuple[float, int]] = []
+                for pid, centroid in person_centroids.items():
+                    if img_id in person_images[pid]:
+                        continue
+                    candidates.append((float(emb @ centroid), pid))
+                if not candidates:
+                    continue
+
+                candidates.sort(key=lambda item: item[0], reverse=True)
+                best_sim, best_pid = candidates[0]
+                second_sim = candidates[1][0] if len(candidates) > 1 else -1.0
+
+                member_sims = sorted(
+                    (float(m @ emb) for m in person_members[best_pid]),
+                    reverse=True,
+                )[:top_k]
+                top_avg = float(np.mean(member_sims)) if member_sims else best_sim
+
+                is_strong = best_sim >= strong_sim and top_avg >= min_top_k
+                is_good = (
+                    best_sim >= min_sim
+                    and top_avg >= min_top_k
+                    and (best_sim - second_sim) >= min_margin
+                )
+                if not (is_strong or is_good):
+                    continue
+
+                db.assign_face_to_person(face["id"], best_pid, source="auto", confidence=best_sim)
+                person_images[best_pid].add(img_id)
+                person_members[best_pid].append(emb)
+                moved_counts[labels.get(best_pid, "Person")] += 1
+                affected_pids.add(best_pid)
+
+            for pid in affected_pids:
+                db.recompute_person_centroid(pid)
+            if affected_pids:
+                pick_cover_faces(db)
+
+    return dict(moved_counts)
+
+
 class MoveFaceDialog(QDialog):
-    """Select an existing person or create a new person for a face."""
+    """Select an existing person or create a new person for one or more faces."""
 
     def __init__(
         self,
         current_person_id: Optional[int],
         data_folder: Path,
         parent: Optional[QWidget] = None,
+        face_count: int = 1,
     ) -> None:
         super().__init__(parent)
         self._current_person_id = current_person_id
         self._data_folder = data_folder
+        self._face_count = max(1, int(face_count))
         self._target_person_id: Optional[int] = None
         self._create_new_name: Optional[str] = None
 
-        self.setWindowTitle("Move Face to Person")
+        noun = "Face" if self._face_count == 1 else f"{self._face_count} Faces"
+        self.setWindowTitle(f"Shift {noun} to Person")
         self.resize(380, 440)
         self._build_ui()
 
@@ -391,11 +574,14 @@ class MoveFaceDialog(QDialog):
         self._list_widget.addItem(new_item)
 
         with Database(self._data_folder / "library.db") as db:
-            for p in db.get_all_persons():
+            persons = db.get_all_persons()
+            labels = person_label_map(persons)
+            for p in persons:
                 if p["id"] == self._current_person_id:
                     continue
                 count = p["face_count"]
-                item = QListWidgetItem(f"{p['display_name']} ({count} photos)")
+                disp = labels.get(p["id"], p["display_name"])
+                item = QListWidgetItem(f"{disp} ({count} photo{'s' if count != 1 else ''})")
                 item.setData(Qt.ItemDataRole.UserRole, p["id"])
                 if p["cover_face_id"]:
                     c_face = db.get_face_by_id(p["cover_face_id"])
@@ -413,7 +599,7 @@ class MoveFaceDialog(QDialog):
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
 
-        move_btn = QPushButton("Move")
+        move_btn = QPushButton("Shift" if self._face_count > 1 else "Move")
         move_btn.setProperty("variant", "primary")
         move_btn.clicked.connect(self._on_move_clicked)
         btn_row.addWidget(move_btn)
@@ -459,7 +645,9 @@ class _FaceGridModel(QAbstractListModel):
 
 
 class _FaceGridDelegate(QStyledItemDelegate):
-    def __init__(self, view: QListView) -> None:
+    """Paints rounded face thumbnails with hover, selection ring, and check badge."""
+
+    def __init__(self, view: "SelectableFaceView") -> None:
         super().__init__(view)
         self._view = view
         self._ts = _DETAIL_FACE_SIZE
@@ -481,18 +669,22 @@ class _FaceGridDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        col = index.row() % self._cols
         x = option.rect.x()
         y = option.rect.y()
         w = max(1, option.rect.width() - _DETAIL_GAP)
         h = max(1, option.rect.height() - _DETAIL_GAP)
-        if col == self._cols - 1 and self._content_w > x:
-            w = max(1, min(w + _DETAIL_GAP + 6, self._content_w - x))
+        if self._content_w > x:
+            col = index.row() % self._cols
+            if col == self._cols - 1:
+                w = max(1, min(w + _DETAIL_GAP + 6, self._content_w - x))
         rect = QRect(x, y, w, h)
 
         face = index.data(Qt.ItemDataRole.UserRole)
         thumb_path = face["thumb_path"] if face is not None else None
         t = get_theme_manager().tokens
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        multi_active = self._view.selection_mode_active
 
         path = QPainterPath()
         path.addRoundedRect(rect, 8, 8)
@@ -504,11 +696,27 @@ class _FaceGridDelegate(QStyledItemDelegate):
         else:
             painter.fillRect(rect, QColor(t.bg_hover))
 
-        if option.state & QStyle.StateFlag.State_MouseOver:
+        if is_hovered and not is_selected:
             painter.fillRect(rect, QColor(0, 0, 0, 35))
+        if is_selected:
+            painter.fillRect(rect, QColor(37, 99, 235, 55))
 
         painter.setClipping(False)
-        if option.state & QStyle.StateFlag.State_HasFocus:
+
+        if is_selected:
+            painter.setPen(QPen(QColor(t.accent), 2))
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 8, 8)
+
+        if is_selected or (is_hovered and multi_active):
+            c_rect = QRect(rect.left() + 8, rect.top() + 8, 22, 22)
+            painter.setPen(QPen(QColor(t.accent if is_selected else "#ffffff"), 1.5))
+            painter.setBrush(QColor(t.accent) if is_selected else QColor(0, 0, 0, 120))
+            painter.drawEllipse(c_rect)
+            if is_selected:
+                check_pm = get_icon_pixmap("check", 13, "#ffffff")
+                painter.drawPixmap(c_rect.adjusted(4, 4, -5, -5), check_pm)
+
+        if (option.state & QStyle.StateFlag.State_HasFocus) and not is_selected:
             painter.setPen(QPen(QColor(t.accent), 1))
             painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 8, 8)
 
@@ -522,19 +730,139 @@ class _FaceGridDelegate(QStyledItemDelegate):
         pm = QPixmapCache.find(key)
         if pm is not None and not pm.isNull():
             return pm
-        raw = QPixmap(str(thumb_path))
-        if raw.isNull():
-            return None
-        scaled = raw.scaled(
-            target,
-            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        cx = max(0, (scaled.width() - target.width()) // 2)
-        cy = max(0, (scaled.height() - target.height()) // 2)
-        cropped = scaled.copy(QRect(cx, cy, target.width(), target.height()))
+
+        reader = QImageReader(str(thumb_path))
+        reader.setAutoTransform(True)
+        src_sz = reader.size()
+        if src_sz.isValid() and src_sz.width() > 0 and src_sz.height() > 0:
+            reader.setScaledSize(
+                src_sz.scaled(target, Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            )
+            img = reader.read()
+            if img.isNull():
+                return None
+            cx = max(0, (img.width() - target.width()) // 2)
+            cy = max(0, (img.height() - target.height()) // 2)
+            cropped = QPixmap.fromImage(img.copy(QRect(cx, cy, target.width(), target.height())))
+        else:
+            raw = QPixmap(str(thumb_path))
+            if raw.isNull():
+                return None
+            scaled = raw.scaled(
+                target,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            cx = max(0, (scaled.width() - target.width()) // 2)
+            cy = max(0, (scaled.height() - target.height()) // 2)
+            cropped = scaled.copy(QRect(cx, cy, target.width(), target.height()))
+
         QPixmapCache.insert(key, cropped)
         return cropped
+
+
+class SelectableFaceView(QListView):
+    """Virtualized face grid with optional toggle multi-select mode."""
+
+    face_activated = Signal(object)
+    selection_changed = Signal(int)
+
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        open_on_single_click: bool = False,
+        thumb_size: int = _DETAIL_FACE_SIZE,
+    ) -> None:
+        super().__init__(parent)
+        self._open_on_single_click = open_on_single_click
+        self.selection_mode_active: bool = False
+        self._skip_next_click = False
+
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setUniformItemSizes(True)
+        self.setMovement(QListView.Movement.Static)
+        self.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setSpacing(0)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._delegate = _FaceGridDelegate(self)
+        self._delegate.set_metrics(thumb_size, 5, 0)
+        self.setItemDelegate(self._delegate)
+        self.clicked.connect(self._on_clicked)
+        self.doubleClicked.connect(self._on_double_clicked)
+
+    def setModel(self, model) -> None:  # type: ignore[override]
+        super().setModel(model)
+        if self.selectionModel() is not None:
+            self.selectionModel().selectionChanged.connect(self._emit_selection_count)
+        self._emit_selection_count()
+
+    def set_selection_mode(self, active: bool) -> None:
+        self.selection_mode_active = active
+        if not active:
+            self.clearSelection()
+        self.viewport().update()
+
+    def selected_faces(self) -> list:
+        if self.selectionModel() is None:
+            return []
+        out = []
+        for idx in self.selectionModel().selectedIndexes():
+            f = idx.data(Qt.ItemDataRole.UserRole)
+            if f is not None:
+                out.append(f)
+        return out
+
+    def select_all_faces(self) -> None:
+        m = self.model()
+        if m is None or m.rowCount() == 0 or self.selectionModel() is None:
+            return
+        sel = QItemSelection(m.index(0, 0), m.index(m.rowCount() - 1, 0))
+        self.selectionModel().select(sel, self.selectionModel().SelectionFlag.Select)
+
+    def _emit_selection_count(self, *_args) -> None:
+        count = len(self.selectionModel().selectedIndexes()) if self.selectionModel() else 0
+        self.selection_changed.emit(count)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        self._skip_next_click = False
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.selection_mode_active
+            and not (
+                event.modifiers()
+                & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+            )
+        ):
+            idx = self.indexAt(event.position().toPoint())
+            if idx.isValid() and self.selectionModel() is not None:
+                self._skip_next_click = True
+                self.selectionModel().select(idx, self.selectionModel().SelectionFlag.Toggle)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def _on_clicked(self, index: QModelIndex) -> None:
+        if self._skip_next_click:
+            self._skip_next_click = False
+            return
+        if not self._open_on_single_click or self.selection_mode_active:
+            return
+        if self.selectionModel() and len(self.selectionModel().selectedIndexes()) > 1:
+            return
+        face = index.data(Qt.ItemDataRole.UserRole)
+        if face is not None:
+            self.face_activated.emit(face)
+
+    def _on_double_clicked(self, index: QModelIndex) -> None:
+        if self._open_on_single_click or self.selection_mode_active:
+            return
+        face = index.data(Qt.ItemDataRole.UserRole)
+        if face is not None:
+            self.face_activated.emit(face)
 
 
 class PersonDetailPanel(QWidget):
@@ -606,6 +934,12 @@ class PersonDetailPanel(QWidget):
         title_col.addWidget(self._count_lbl)
         header.addLayout(title_col, stretch=1)
 
+        self._select_btn = QPushButton("Select")
+        self._select_btn.setCheckable(True)
+        self._select_btn.setToolTip("Select multiple photos to shift to another person")
+        self._select_btn.toggled.connect(self._on_select_toggled)
+        header.addWidget(self._select_btn)
+
         self._rename_btn = QPushButton("Rename")
         self._rename_btn.clicked.connect(self._start_inline_rename)
         header.addWidget(self._rename_btn)
@@ -626,33 +960,65 @@ class PersonDetailPanel(QWidget):
 
         layout.addLayout(header)
 
-        hint = QLabel("Double-click any photo to open it full size, or right-click to reassign.")
+        hint = QLabel(
+            "Double-click to open full size, right-click to move, or use Select to shift multiple."
+        )
         hint.setProperty("role", "caption")
         layout.addWidget(hint)
 
-        # Virtualized face grid
-        self._face_view = QListView()
-        self._face_view.setViewMode(QListView.ViewMode.IconMode)
-        self._face_view.setResizeMode(QListView.ResizeMode.Adjust)
-        self._face_view.setUniformItemSizes(True)
-        self._face_view.setMovement(QListView.Movement.Static)
-        self._face_view.setFrameShape(QFrame.Shape.NoFrame)
-        self._face_view.setSpacing(0)
-        self._face_view.setMouseTracking(True)
-        self._face_view.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Virtualized face grid with multi-select support
+        self._face_view = SelectableFaceView(self, open_on_single_click=False)
         self._face_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._face_view.customContextMenuRequested.connect(self._show_face_menu)
-        self._face_view.doubleClicked.connect(self._on_face_double_clicked)
-
-        self._face_delegate = _FaceGridDelegate(self._face_view)
-        self._face_view.setItemDelegate(self._face_delegate)
+        self._face_view.face_activated.connect(lambda f: self._open_full_photo(f["id"]))
+        self._face_view.selection_changed.connect(self._on_face_selection_changed)
+        self._face_delegate = self._face_view._delegate
         layout.addWidget(self._face_view, stretch=1)
+
+        # Floating multi-select action bar
+        self._action_bar = QFrame(self)
+        self._action_bar.setProperty("surface", "toast")
+        self._action_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bar_lay = QHBoxLayout(self._action_bar)
+        bar_lay.setContentsMargins(14, 8, 14, 8)
+        bar_lay.setSpacing(8)
+
+        self._sel_count_lbl = QLabel("0 selected")
+        self._sel_count_lbl.setProperty("role", "sectionTitle")
+        bar_lay.addWidget(self._sel_count_lbl)
+
+        bar_lay.addSpacing(6)
+
+        self._bar_all_btn = QPushButton("Select all")
+        self._bar_all_btn.setProperty("variant", "link")
+        self._bar_all_btn.clicked.connect(self._face_view.select_all_faces)
+        bar_lay.addWidget(self._bar_all_btn)
+
+        self._bar_unassign_btn = QPushButton("Not this person")
+        self._bar_unassign_btn.setToolTip("Move selected photos to Unassigned Faces")
+        self._bar_unassign_btn.clicked.connect(self._on_bulk_unassign)
+        bar_lay.addWidget(self._bar_unassign_btn)
+
+        self._bar_shift_btn = QPushButton("Shift to person...")
+        self._bar_shift_btn.setProperty("variant", "primary")
+        self._bar_shift_btn.clicked.connect(self._on_bulk_shift)
+        bar_lay.addWidget(self._bar_shift_btn)
+
+        self._bar_clear_btn = QPushButton("Clear")
+        self._bar_clear_btn.setProperty("variant", "link")
+        self._bar_clear_btn.setProperty("edge", "right")
+        self._bar_clear_btn.clicked.connect(self._clear_selection)
+        bar_lay.addWidget(self._bar_clear_btn)
+
+        self._action_bar.hide()
 
     def load_person(self, person_row: Any, faces: list, data_folder: Path) -> None:
         self._data_folder = data_folder
+        self._clear_selection()
         self._bind_person(person_row, faces)
 
     def clear(self) -> None:
+        self._clear_selection()
         self._person = None
         self._faces = []
         self._face_view.setModel(None)
@@ -696,6 +1062,76 @@ class PersonDetailPanel(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._sync_face_columns()
+        if self._action_bar.isVisible():
+            self._position_action_bar()
+
+    def _on_select_toggled(self, checked: bool) -> None:
+        self._face_view.set_selection_mode(checked)
+        self._update_action_bar()
+
+    def _on_face_selection_changed(self, _count: int) -> None:
+        self._update_action_bar()
+
+    def _clear_selection(self) -> None:
+        self._select_btn.setChecked(False)
+        self._face_view.set_selection_mode(False)
+        self._action_bar.hide()
+
+    def _update_action_bar(self) -> None:
+        sel = self._face_view.selected_faces()
+        count = len(sel)
+        if count == 0:
+            self._action_bar.hide()
+            return
+        self._sel_count_lbl.setText(f"{count} selected")
+        self._bar_all_btn.setVisible(count < len(self._faces))
+        self._position_action_bar()
+        self._action_bar.show()
+        self._action_bar.raise_()
+
+    def _position_action_bar(self) -> None:
+        self._action_bar.adjustSize()
+        w = min(self.width() - 48, max(380, self._action_bar.sizeHint().width()))
+        h = self._action_bar.sizeHint().height()
+        self._action_bar.setFixedWidth(w)
+        x = max(24, (self.width() - w) // 2)
+        y = max(24, self.height() - h - 20)
+        self._action_bar.move(x, y)
+
+    def _on_bulk_shift(self) -> None:
+        if self._data_folder is None or self._person is None:
+            return
+        sel = self._face_view.selected_faces()
+        if not sel:
+            return
+        face_ids = [int(f["id"]) for f in sel]
+        dialog = MoveFaceDialog(
+            self._person["id"], self._data_folder, self, face_count=len(face_ids)
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            target_id, new_name = dialog.get_result()
+            moved, dest_name = bulk_reassign_faces(
+                self._data_folder, face_ids, target_id, new_name
+            )
+            if moved > 0:
+                self._clear_selection()
+                self._reload_data()
+                noun = "photo" if moved == 1 else "photos"
+                self.merged.emit(f"Shifted {moved} {noun} to \"{dest_name}\".", None)
+
+    def _on_bulk_unassign(self) -> None:
+        if self._data_folder is None or self._person is None:
+            return
+        sel = self._face_view.selected_faces()
+        if not sel:
+            return
+        face_ids = [int(f["id"]) for f in sel]
+        moved = bulk_unassign_faces(self._data_folder, face_ids)
+        if moved > 0:
+            self._clear_selection()
+            self._reload_data()
+            noun = "photo" if moved == 1 else "photos"
+            self.merged.emit(f"Moved {moved} {noun} to Unassigned Faces.", None)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self._name_edit:
@@ -756,8 +1192,18 @@ class PersonDetailPanel(QWidget):
         if face is None:
             return
         face_id = face["id"]
+        selected = self._face_view.selected_faces()
+        multi_selected = len(selected) > 1 and any(f["id"] == face_id for f in selected)
 
         menu = QMenu(self)
+        shift_multi_act = None
+        unassign_multi_act = None
+        if multi_selected:
+            n = len(selected)
+            shift_multi_act = menu.addAction(f"Shift {n} selected to person...")
+            unassign_multi_act = menu.addAction(f"Not this person ({n} selected)")
+            menu.addSeparator()
+
         view_act = menu.addAction("View full photo")
         menu.addSeparator()
         new_act = menu.addAction("Move to new person...")
@@ -767,7 +1213,11 @@ class PersonDetailPanel(QWidget):
         unassign_act = menu.addAction("Not this person")
 
         act = menu.exec(self._face_view.viewport().mapToGlobal(pos))
-        if act == view_act:
+        if shift_multi_act is not None and act == shift_multi_act:
+            self._on_bulk_shift()
+        elif unassign_multi_act is not None and act == unassign_multi_act:
+            self._on_bulk_unassign()
+        elif act == view_act:
             self._open_full_photo(face_id)
         elif act == new_act:
             self._create_new_person_for_face(face_id)
@@ -1360,6 +1810,9 @@ class PeoplePanel(QWidget):
 
     def _show_merge_toast(self, message: str, undo_fn) -> None:
         if self._mw is None:
+            return
+        if undo_fn is None:
+            self._mw.show_toast(message)
             return
 
         def _undo() -> None:

@@ -45,37 +45,106 @@ from autosorter.app.widgets import ElidedLabel, person_label_map
 
 
 class _ViewerCanvas(QLabel):
-    """Displays scaled photo + optional interactive face bounding boxes."""
+    """Displays scaled photo + optional interactive face bounding boxes + drag pan."""
 
     face_clicked = Signal(dict, QPoint)
     zoom_wheel = Signal(int)
+    pan_delta = Signal(int, int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._face_rects: List[Tuple[QRect, dict]] = []
+        self._can_pan: bool = False
+        self._dragging: bool = False
+        self._press_pos: Optional[QPoint] = None
+        self._last_drag_pos: Optional[QPoint] = None
+        self._pressed_face: Optional[dict] = None
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setStyleSheet("background-color: #111113; color: #a8a8b0;")
 
     def set_face_rects(self, rects: List[Tuple[QRect, dict]]) -> None:
         self._face_rects = rects
-        self.setCursor(
-            Qt.CursorShape.PointingHandCursor if rects else Qt.CursorShape.ArrowCursor
-        )
+        self._update_cursor()
+
+    def set_pan_enabled(self, enabled: bool) -> None:
+        self._can_pan = enabled
+        self._update_cursor()
+
+    def _update_cursor(self, pos: Optional[QPoint] = None) -> None:
+        if self._dragging:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        if pos is not None and self._hit_face(pos) is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
+        if self._can_pan:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self._face_rects:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def _hit_face(self, pos: QPoint) -> Optional[dict]:
+        if not self._face_rects:
+            return None
+        pm = self.pixmap()
+        if pm is None or pm.isNull():
+            return None
+        ox = (self.width() - pm.width()) // 2
+        oy = (self.height() - pm.height()) // 2
+        ax = pos.x() - ox
+        ay = pos.y() - oy
+        for rect, face_row in self._face_rects:
+            if rect.contains(ax, ay):
+                return face_row
+        return None
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._face_rects:
-            pm = self.pixmap()
-            if pm is not None and not pm.isNull():
-                pos = event.position().toPoint()
-                ox = (self.width() - pm.width()) // 2
-                oy = (self.height() - pm.height()) // 2
-                ax = pos.x() - ox
-                ay = pos.y() - oy
-                for rect, face_row in self._face_rects:
-                    if rect.contains(ax, ay):
-                        self.face_clicked.emit(face_row, event.globalPosition().toPoint())
-                        return
+        if event.button() == Qt.MouseButton.LeftButton:
+            gpos = event.globalPosition().toPoint()
+            self._press_pos = gpos
+            self._last_drag_pos = gpos
+            self._dragging = False
+            self._pressed_face = self._hit_face(event.position().toPoint())
+            if self._can_pan or self._pressed_face is not None:
+                event.accept()
+                return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if (event.buttons() & Qt.MouseButton.LeftButton) and self._press_pos is not None:
+            cur = event.globalPosition().toPoint()
+            if not self._dragging and self._can_pan and (cur - self._press_pos).manhattanLength() >= 4:
+                self._dragging = True
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            if self._dragging and self._last_drag_pos is not None:
+                delta = cur - self._last_drag_pos
+                self._last_drag_pos = cur
+                self.pan_delta.emit(-delta.x(), -delta.y())
+                event.accept()
+                return
+        self._update_cursor(event.position().toPoint())
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            was_dragging = self._dragging
+            pressed_face = self._pressed_face
+            self._dragging = False
+            self._press_pos = None
+            self._last_drag_pos = None
+            self._pressed_face = None
+            self._update_cursor(event.position().toPoint())
+            if not was_dragging and pressed_face is not None:
+                self.face_clicked.emit(pressed_face, event.globalPosition().toPoint())
+                event.accept()
+                return
+            if was_dragging:
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         delta = event.angleDelta().y()
@@ -265,13 +334,25 @@ class PhotoViewer(QWidget):
         body.setSpacing(0)
 
         self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
+        self._scroll.setWidgetResizable(False)
         self._scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._scroll.setStyleSheet("QScrollArea { background-color: #111113; border: none; }")
+        self._scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._scroll.setStyleSheet(
+            "QScrollArea { background-color: #111113; border: none; }"
+            "QScrollBar:horizontal { background: #18181b; height: 10px; margin: 0; }"
+            "QScrollBar::handle:horizontal { background: rgba(255,255,255,0.28); border-radius: 5px; min-width: 28px; }"
+            "QScrollBar::handle:horizontal:hover { background: rgba(255,255,255,0.45); }"
+            "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: none; width: 0px; }"
+            "QScrollBar:vertical { background: #18181b; width: 10px; margin: 0; }"
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,0.28); border-radius: 5px; min-height: 28px; }"
+            "QScrollBar::handle:vertical:hover { background: rgba(255,255,255,0.45); }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; height: 0px; }"
+        )
 
         self._canvas = _ViewerCanvas()
         self._canvas.face_clicked.connect(self._on_face_clicked)
         self._canvas.zoom_wheel.connect(self._on_wheel_zoom)
+        self._canvas.pan_delta.connect(self._pan_by)
         self._scroll.setWidget(self._canvas)
         body.addWidget(self._scroll, stretch=1)
 
@@ -367,6 +448,9 @@ class PhotoViewer(QWidget):
         if img is None:
             self._raw_pixmap = None
             self._canvas.set_face_rects([])
+            self._canvas.set_pan_enabled(False)
+            vp = self._scroll.viewport().size()
+            self._canvas.setFixedSize(max(200, vp.width()), max(200, vp.height()))
             self._canvas.setText("Could not load image")
             self._update_info_drawer()
             return
@@ -406,6 +490,16 @@ class PhotoViewer(QWidget):
         vp = self._scroll.viewport().size()
         avail_w = max(200, vp.width() - 16)
         avail_h = max(200, vp.height() - 16)
+
+        hbar = self._scroll.horizontalScrollBar()
+        vbar = self._scroll.verticalScrollBar()
+        old_w = max(1, self._canvas.width())
+        old_h = max(1, self._canvas.height())
+        if self._zoom_mode == "custom" and (hbar.maximum() > 0 or vbar.maximum() > 0):
+            rx = (hbar.value() + vp.width() / 2.0) / old_w
+            ry = (vbar.value() + vp.height() / 2.0) / old_h
+        else:
+            rx, ry = 0.5, 0.5
 
         if self._zoom_mode == "fit":
             display = self._raw_pixmap.scaled(
@@ -463,8 +557,29 @@ class PhotoViewer(QWidget):
 
             painter.end()
 
+        canvas_w = max(max(1, vp.width()), display.width())
+        canvas_h = max(max(1, vp.height()), display.height())
+        self._canvas.setFixedSize(canvas_w, canvas_h)
         self._canvas.set_face_rects(face_rects)
+        self._canvas.set_pan_enabled(
+            display.width() > vp.width() or display.height() > vp.height()
+        )
         self._canvas.setPixmap(display)
+
+        if self._zoom_mode == "fit":
+            hbar.setValue(0)
+            vbar.setValue(0)
+        else:
+            hbar.setValue(max(0, min(hbar.maximum(), int(round(rx * canvas_w - vp.width() / 2.0)))))
+            vbar.setValue(max(0, min(vbar.maximum(), int(round(ry * canvas_h - vp.height() / 2.0)))))
+
+    def _pan_by(self, dx: int, dy: int) -> None:
+        hbar = self._scroll.horizontalScrollBar()
+        vbar = self._scroll.verticalScrollBar()
+        if hbar.maximum() > 0:
+            hbar.setValue(max(0, min(hbar.maximum(), hbar.value() + dx)))
+        if vbar.maximum() > 0:
+            vbar.setValue(max(0, min(vbar.maximum(), vbar.value() + dy)))
 
     def _step(self, delta: int) -> None:
         if not self._image_list:
@@ -685,6 +800,27 @@ class PhotoViewer(QWidget):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         k = event.key()
+        mods = event.modifiers()
+        if mods & Qt.KeyboardModifier.ShiftModifier:
+            step = 80
+            if k == Qt.Key.Key_Left:
+                self._pan_by(-step, 0)
+                return
+            if k == Qt.Key.Key_Right:
+                self._pan_by(step, 0)
+                return
+            if k == Qt.Key.Key_Up:
+                self._pan_by(0, -step)
+                return
+            if k == Qt.Key.Key_Down:
+                self._pan_by(0, step)
+                return
+        if k == Qt.Key.Key_Up:
+            self._pan_by(0, -80)
+            return
+        if k == Qt.Key.Key_Down:
+            self._pan_by(0, 80)
+            return
         if k == Qt.Key.Key_Left:
             self._step(-1)
             return
@@ -716,8 +852,11 @@ class PhotoViewer(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if self._zoom_mode == "fit":
+        if self._raw_pixmap is not None and not self._raw_pixmap.isNull():
             self._render_pixmap()
+        else:
+            vp = self._scroll.viewport().size()
+            self._canvas.setFixedSize(max(1, vp.width()), max(1, vp.height()))
 
     def closeEvent(self, event) -> None:
         self._raw_pixmap = None
