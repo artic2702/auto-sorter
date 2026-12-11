@@ -38,7 +38,13 @@ from PySide6.QtWidgets import (
 
 from autosorter.app.icons import get_icon
 from autosorter.app.theme import ThemeTokens, get_theme_manager
-from autosorter.app.widgets import AvatarLabel, ElidedLabel, EmptyStateWidget, PageHeader
+from autosorter.app.widgets import (
+    AvatarLabel,
+    ElidedLabel,
+    EmptyStateWidget,
+    PageHeader,
+    person_label_map,
+)
 from autosorter.core.db import Database
 
 if TYPE_CHECKING:
@@ -56,8 +62,112 @@ _DETAIL_GAP = 6
 # Dialogs: Merge & Move Face (clean neutral theme)
 # ======================================================================
 
+class _MergePersonRow(QFrame):
+    """Clickable person row inside MergePersonDialog with circular avatar and selected state."""
+
+    selected = Signal(int, str)
+    activated = Signal(int, str)
+
+    def __init__(
+        self,
+        person_id: int,
+        name: str,
+        count: int,
+        thumb_path: Optional[str],
+        avatar_name: str,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._person_id = person_id
+        self._name = name
+        self._is_selected = False
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(48)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 6, 12, 6)
+        lay.setSpacing(10)
+
+        avatar = AvatarLabel(34)
+        avatar.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        avatar.set_person(thumb_path, avatar_name)
+        lay.addWidget(avatar)
+
+        lbl = ElidedLabel(name)
+        lbl.setStyleSheet("font-size: 13px; font-weight: 500; background: transparent;")
+        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(lbl, stretch=1)
+
+        cnt = QLabel(f"{count:,} photo{'' if count == 1 else 's'}")
+        cnt.setProperty("role", "caption")
+        cnt.setStyleSheet("background: transparent;")
+        cnt.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(cnt)
+
+        self._apply_style()
+
+    def set_selected(self, sel: bool) -> None:
+        if self._is_selected != sel:
+            self._is_selected = sel
+            self._apply_style()
+
+    def _apply_style(self) -> None:
+        t = get_theme_manager().tokens
+        if self._is_selected:
+            self.setStyleSheet(
+                f"_MergePersonRow {{ background-color: {t.accent_tint}; "
+                f"border: 1px solid {t.accent}; border-radius: 6px; }}"
+            )
+        else:
+            self.setStyleSheet(
+                f"_MergePersonRow {{ background-color: transparent; border: 1px solid transparent; border-radius: 6px; }}"
+                f"_MergePersonRow:hover {{ background-color: {t.bg_hover}; }}"
+            )
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.selected.emit(self._person_id, self._name)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.activated.emit(self._person_id, self._name)
+        super().mouseDoubleClickEvent(event)
+
+
+def _merge_with_undo(data_folder: Path, src_id: int, target_id: int):
+    """Merge src_id into target_id and return (src_name, target_name, undo_callback)."""
+    with Database(data_folder / "library.db") as db:
+        src_p = db.get_person_by_id(src_id)
+        dst_p = db.get_person_by_id(target_id)
+        all_p = db.get_all_persons()
+        labels = person_label_map(all_p)
+        src_name = labels.get(src_id, src_p["display_name"] if src_p else "Person")
+        dst_name = labels.get(target_id, dst_p["display_name"] if dst_p else "Person")
+        was_user_set = bool(src_p["name_is_user_set"]) if src_p else False
+        cover_fid = src_p["cover_face_id"] if src_p else None
+        face_ids = [f["id"] for f in db.get_faces_for_person(src_id)]
+        db.merge_persons(src_id, target_id)
+
+    def _undo() -> None:
+        if not face_ids:
+            return
+        with Database(data_folder / "library.db") as db:
+            new_pid = db.create_person_for_face(
+                face_ids[0], src_name if was_user_set else None
+            )
+            for fid in face_ids[1:]:
+                db.reassign_face(fid, new_pid)
+            if cover_fid and cover_fid in face_ids:
+                db.update_person_cover(new_pid, cover_fid)
+            db.refresh_person_face_counts([new_pid, target_id])
+
+    return src_name, dst_name, _undo
+
+
 class MergePersonDialog(QDialog):
-    """Select another person to merge into, with live search and circular avatars."""
+    """Centered, opaque 420 px modal card with dimmed backdrop and scrollable person rows."""
 
     def __init__(
         self,
@@ -71,20 +181,43 @@ class MergePersonDialog(QDialog):
         self._source_name = source_name
         self._data_folder = data_folder
         self._selected_target_id: Optional[int] = None
+        self._selected_target_name: str = ""
+        self._rows: List[_MergePersonRow] = []
+        self._backdrop: Optional[QWidget] = None
 
+        self.setModal(True)
         self.setWindowTitle(f"Merge \"{source_name}\"")
-        self.resize(400, 480)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._build_ui()
 
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
+        t = get_theme_manager().tokens
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 12, 12, 14)
 
-        hdr = QLabel(f"Merge all photos of \"{self._source_name}\" into:")
+        self._card = QFrame()
+        self._card.setObjectName("MergeModalCard")
+        self._card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._card.setFixedWidth(420)
+        self._card.setStyleSheet(
+            f"#MergeModalCard {{ background-color: {t.bg_elevated}; "
+            f"border: 1px solid {t.border_control}; border-radius: 10px; }}"
+        )
+
+        layout = QVBoxLayout(self._card)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(10)
+
+        hdr = QLabel(f"Merge \"{self._source_name}\" into")
         hdr.setProperty("role", "sectionTitle")
+        hdr.setStyleSheet("font-size: 15px; font-weight: 600;")
         hdr.setWordWrap(True)
         layout.addWidget(hdr)
+
+        sub = QLabel("Photos will move to the person you choose.")
+        sub.setProperty("role", "secondary")
+        layout.addWidget(sub)
 
         self._search_edit = QLineEdit()
         self._search_edit.setPlaceholderText("Filter by name")
@@ -92,64 +225,130 @@ class MergePersonDialog(QDialog):
         self._search_edit.textChanged.connect(self._populate_list)
         layout.addWidget(self._search_edit)
 
-        self._list_widget = QListWidget()
-        self._list_widget.setIconSize(QSize(38, 38))
-        self._list_widget.itemDoubleClicked.connect(self._on_merge_clicked)
-        self._populate_list()
-        layout.addWidget(self._list_widget, stretch=1)
+        self._list_scroll = QScrollArea()
+        self._list_scroll.setWidgetResizable(True)
+        self._list_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._list_scroll.setFixedHeight(248)
+        self._list_scroll.setStyleSheet(
+            f"QScrollArea {{ background-color: {t.bg_content}; "
+            f"border: 1px solid {t.border_hairline}; border-radius: 8px; }}"
+        )
+
+        self._list_body = QWidget()
+        self._list_body.setStyleSheet(f"background-color: {t.bg_content};")
+        self._list_lay = QVBoxLayout(self._list_body)
+        self._list_lay.setContentsMargins(6, 6, 6, 6)
+        self._list_lay.setSpacing(2)
+        self._list_lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self._list_scroll.setWidget(self._list_body)
+        layout.addWidget(self._list_scroll)
 
         btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 6, 0, 0)
+        btn_row.setSpacing(8)
         btn_row.addStretch(1)
+
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(cancel_btn)
 
-        merge_btn = QPushButton("Merge")
-        merge_btn.setProperty("variant", "primary")
-        merge_btn.clicked.connect(self._on_merge_clicked)
-        btn_row.addWidget(merge_btn)
+        self._merge_btn = QPushButton("Merge")
+        self._merge_btn.setProperty("variant", "primary")
+        self._merge_btn.setEnabled(False)
+        self._merge_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self._merge_btn)
         layout.addLayout(btn_row)
 
+        outer.addWidget(self._card)
+        self._populate_list()
+
+    def paintEvent(self, event) -> None:
+        # Soft pre-rendered style multi-ring shadow around opaque card (no blur effect)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = self._card.geometry()
+        for spread, alpha in ((8, 18), (5, 28), (2, 42)):
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, alpha))
+            p.drawRoundedRect(
+                r.adjusted(-spread, -spread + 2, spread, spread + 2), 10 + spread // 2, 10 + spread // 2
+            )
+        p.end()
+        super().paintEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        pw = self.parentWidget()
+        host = pw.window() if pw is not None else None
+        if host is not None and host.isVisible():
+            if self._backdrop is None:
+                self._backdrop = QWidget(host)
+                self._backdrop.setStyleSheet("background-color: rgba(0, 0, 0, 125);")
+                self._backdrop.setGeometry(host.rect())
+                self._backdrop.show()
+                self._backdrop.raise_()
+            self.adjustSize()
+            center = host.mapToGlobal(host.rect().center())
+            self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
+            self.raise_()
+
+    def _clear_backdrop(self) -> None:
+        if self._backdrop is not None:
+            self._backdrop.hide()
+            self._backdrop.deleteLater()
+            self._backdrop = None
+
+    def done(self, result: int) -> None:
+        self._clear_backdrop()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._clear_backdrop()
+        super().closeEvent(event)
+
     def _populate_list(self) -> None:
-        self._list_widget.clear()
+        self._rows.clear()
+        self._selected_target_id = None
+        self._selected_target_name = ""
+        self._merge_btn.setEnabled(False)
+        while self._list_lay.count():
+            w = self._list_lay.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+
         query = self._search_edit.text().strip().lower()
         with Database(self._data_folder / "library.db") as db:
             persons = db.get_all_persons()
+            labels = person_label_map(persons)
             for p in persons:
                 if p["id"] == self._source_id:
                     continue
-                name = p["display_name"]
-                if query and query not in name.lower():
+                disp = labels.get(p["id"], p["display_name"])
+                if query and query not in disp.lower():
                     continue
-                count = p["face_count"]
-                item = QListWidgetItem(f"{name} ({count} photo{'s' if count != 1 else ''})")
-                item.setData(Qt.ItemDataRole.UserRole, p["id"])
-                item.setData(Qt.ItemDataRole.UserRole + 1, name)
+                thumb_path = None
                 if p["cover_face_id"]:
-                    c_face = db.get_face_by_id(p["cover_face_id"])
-                    if c_face and c_face["thumb_path"] and Path(c_face["thumb_path"]).is_file():
-                        pix = QPixmap(c_face["thumb_path"])
-                        if not pix.isNull():
-                            item.setIcon(QIcon(AvatarLabel._make_circle_pixmap(pix, 38)))
-                self._list_widget.addItem(item)
+                    cf = db.get_face_by_id(p["cover_face_id"])
+                    if cf and cf["thumb_path"]:
+                        thumb_path = cf["thumb_path"]
+                row = _MergePersonRow(
+                    p["id"], disp, p["face_count"], thumb_path, p["display_name"]
+                )
+                row.selected.connect(self._on_row_selected)
+                row.activated.connect(self._on_row_activated)
+                self._rows.append(row)
+                self._list_lay.addWidget(row)
 
-    def _on_merge_clicked(self) -> None:
-        cur = self._list_widget.currentItem()
-        if not cur:
-            QMessageBox.information(self, "Select Person", "Choose a person to merge into.")
-            return
-        target_id = cur.data(Qt.ItemDataRole.UserRole)
-        target_name = cur.data(Qt.ItemDataRole.UserRole + 1)
-        confirm = QMessageBox.question(
-            self,
-            "Confirm Merge",
-            f"Merge \"{self._source_name}\" into \"{target_name}\"?\n\n"
-            f"All photos of \"{self._source_name}\" will be combined under \"{target_name}\".",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if confirm == QMessageBox.StandardButton.Yes:
-            self._selected_target_id = target_id
-            self.accept()
+    def _on_row_selected(self, person_id: int, name: str) -> None:
+        self._selected_target_id = person_id
+        self._selected_target_name = name
+        for r in self._rows:
+            r.set_selected(r._person_id == person_id)
+        self._merge_btn.setEnabled(True)
+
+    def _on_row_activated(self, person_id: int, name: str) -> None:
+        self._on_row_selected(person_id, name)
+        self.accept()
 
     def get_selected_target_id(self) -> Optional[int]:
         return self._selected_target_id
@@ -343,6 +542,7 @@ class PersonDetailPanel(QWidget):
 
     changed = Signal()
     back_requested = Signal()
+    merged = Signal(str, object)
 
     def __init__(
         self,
@@ -642,9 +842,11 @@ class PersonDetailPanel(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             target_id = dialog.get_selected_target_id()
             if target_id:
-                with Database(self._data_folder / "library.db") as db:
-                    db.merge_persons(self._person["id"], target_id)
+                src_name, dst_name, undo_fn = _merge_with_undo(
+                    self._data_folder, self._person["id"], target_id
+                )
                 self.changed.emit()
+                self.merged.emit(f"Merged \"{src_name}\" into \"{dst_name}\".", undo_fn)
                 if self._inline_mode:
                     self.back_requested.emit()
                 else:
@@ -996,6 +1198,7 @@ class PeoplePanel(QWidget):
         self._detail_view = PersonDetailPanel(inline_mode=True)
         self._detail_view.back_requested.connect(self._show_grid_view)
         self._detail_view.changed.connect(self._on_detail_changed)
+        self._detail_view.merged.connect(self._show_merge_toast)
         self._stack.addWidget(self._detail_view)
 
     def set_data_folder(self, data_folder: Optional[Path]) -> None:
@@ -1155,6 +1358,17 @@ class PeoplePanel(QWidget):
         if self._mw:
             self._mw.show_toast(f"Renamed to \"{new_name}\".")
 
+    def _show_merge_toast(self, message: str, undo_fn) -> None:
+        if self._mw is None:
+            return
+
+        def _undo() -> None:
+            undo_fn()
+            self.load_persons()
+            self._mw._update_library_summary()
+
+        self._mw.show_toast(message, undo_callback=_undo)
+
     def _on_merge_requested(self, person_id: int, display_name: str) -> None:
         if self._data_folder is None:
             return
@@ -1162,12 +1376,15 @@ class PeoplePanel(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             target_id = dialog.get_selected_target_id()
             if target_id:
-                with Database(self._data_folder / "library.db") as db:
-                    db.merge_persons(person_id, target_id)
+                src_name, dst_name, undo_fn = _merge_with_undo(
+                    self._data_folder, person_id, target_id
+                )
                 self.load_persons()
                 if self._mw:
                     self._mw._update_library_summary()
-                    self._mw.show_toast(f"Merged \"{display_name}\".")
+                    self._show_merge_toast(
+                        f"Merged \"{src_name}\" into \"{dst_name}\".", undo_fn
+                    )
 
     def _on_hide_requested(self, person_id: int, display_name: str) -> None:
         if self._data_folder is None or self._mw is None:

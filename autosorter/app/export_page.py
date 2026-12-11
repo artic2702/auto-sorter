@@ -57,6 +57,10 @@ def _friendly_export_error(raw: str) -> str:
     return "Could not complete the export. Please verify the destination folder and try again."
 
 
+def _photos_phrase(count: int) -> str:
+    return f"{count:,} photo{'' if count == 1 else 's'}"
+
+
 class ExportPage(QWidget):
     """Three-step offline library exporter."""
 
@@ -66,6 +70,7 @@ class ExportPage(QWidget):
         self._dest_folder: Optional[Path] = None
         self._worker: Optional["ExportWorker"] = None
         self._running = False
+        self._completed_once = False
         self._total_available = 0
 
         self._build_ui()
@@ -90,6 +95,7 @@ class ExportPage(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setViewportMargins(0, 0, 0, 0)
 
         body = QWidget()
         lay = QVBoxLayout(body)
@@ -126,6 +132,7 @@ class ExportPage(QWidget):
         p_lay.setSpacing(6)
 
         sel_links = QHBoxLayout()
+        sel_links.setContentsMargins(0, 0, 0, 0)
         sel_links.setSpacing(12)
         all_btn = QPushButton("Select all")
         all_btn.setProperty("variant", "link")
@@ -141,9 +148,10 @@ class ExportPage(QWidget):
         p_lay.addLayout(sel_links)
 
         self._people_list = QListWidget()
+        self._people_list.setStyleSheet("QListWidget { padding: 0px; margin: 0px; }")
         self._people_list.setMaximumWidth(460)
-        self._people_list.setMaximumHeight(168)
-        self._people_list.itemChanged.connect(lambda _it: self._update_controls())
+        self._people_list.setMaximumHeight(160)
+        self._people_list.itemChanged.connect(lambda _it: self._on_selection_edited())
         p_lay.addWidget(self._people_list)
 
         self._people_box.setVisible(False)
@@ -161,7 +169,7 @@ class ExportPage(QWidget):
         self._cb_docs = QCheckBox("Text && Documents")
         self._cb_docs.setChecked(True)
         for cb in (self._cb_group, self._cb_unknown, self._cb_docs):
-            cb.toggled.connect(self._update_controls)
+            cb.toggled.connect(lambda _c: self._on_selection_edited())
             s1.addWidget(cb)
 
         lay.addLayout(s1)
@@ -191,18 +199,25 @@ class ExportPage(QWidget):
         s2.addLayout(dest_row)
 
         lay.addLayout(s2)
-        lay.addWidget(_divider())
+        lay.addStretch(1)
 
-        # ---- Step 3: Go ----
-        s3 = QVBoxLayout()
-        s3.setSpacing(10)
+        self._scroll.setWidget(body)
+        root.addWidget(self._scroll, stretch=1)
+
+        # ---- Step 3: Sticky footer bar so Start export is never clipped ----
+        self._footer = QWidget()
+        f_lay = QVBoxLayout(self._footer)
+        f_lay.setContentsMargins(0, 4, 0, 0)
+        f_lay.setSpacing(10)
+        f_lay.addWidget(_divider())
+
         h3 = QLabel("3. Export")
         h3.setProperty("role", "sectionTitle")
-        s3.addWidget(h3)
+        f_lay.addWidget(h3)
 
         self._summary_lbl = QLabel("Choose a destination folder above, then start exporting.")
         self._summary_lbl.setProperty("role", "secondary")
-        s3.addWidget(self._summary_lbl)
+        f_lay.addWidget(self._summary_lbl)
 
         prog_row = QHBoxLayout()
         prog_row.setSpacing(12)
@@ -216,12 +231,12 @@ class ExportPage(QWidget):
         self._progress_count_lbl.setVisible(False)
         prog_row.addWidget(self._progress_count_lbl)
         prog_row.addStretch(1)
-        s3.addLayout(prog_row)
+        f_lay.addLayout(prog_row)
 
         self._progress_detail = ElidedLabel("")
         self._progress_detail.setProperty("role", "caption")
         self._progress_detail.setVisible(False)
-        s3.addWidget(self._progress_detail)
+        f_lay.addWidget(self._progress_detail)
 
         act_row = QHBoxLayout()
         act_row.setSpacing(10)
@@ -232,19 +247,14 @@ class ExportPage(QWidget):
         act_row.addWidget(self._start_btn)
 
         self._cancel_btn = QPushButton("Cancel")
-        self._cancel_btn.setToolTip("Stop export after the current file")
+        self._cancel_btn.setToolTip("Stop export after the current photo")
         self._cancel_btn.setVisible(False)
         self._cancel_btn.clicked.connect(self._cancel_export)
         act_row.addWidget(self._cancel_btn)
 
         act_row.addStretch(1)
-        s3.addLayout(act_row)
-
-        lay.addLayout(s3)
-        lay.addStretch(1)
-
-        self._scroll.setWidget(body)
-        root.addWidget(self._scroll, stretch=1)
+        f_lay.addLayout(act_row)
+        root.addWidget(self._footer)
 
     # ==================================================================
     # Lifecycle & People Population
@@ -255,10 +265,11 @@ class ExportPage(QWidget):
 
     def refresh(self) -> None:
         data_folder = self._mw.data_folder
+        self._total_available = 0
         if data_folder is None or not (data_folder / "library.db").is_file():
-            self._total_available = 0
             self._empty.setVisible(True)
             self._scroll.setVisible(False)
+            self._footer.setVisible(False)
             self._header.set_count("")
             return
 
@@ -277,12 +288,14 @@ class ExportPage(QWidget):
         if img_count == 0:
             self._empty.setVisible(True)
             self._scroll.setVisible(False)
+            self._footer.setVisible(False)
             self._header.set_count("")
             return
 
         self._empty.setVisible(False)
         self._scroll.setVisible(True)
-        self._header.set_count(f"{img_count:,} photo{'' if img_count == 1 else 's'} available")
+        self._footer.setVisible(True)
+        self._header.set_count(f"{_photos_phrase(img_count)} available")
 
         visible_persons, _ = self._mw.collections_store.filter_visible_persons(persons)
         labels = person_label_map(visible_persons)
@@ -338,19 +351,24 @@ class ExportPage(QWidget):
     # Controls & Export Worker
     # ==================================================================
 
+    def _on_selection_edited(self) -> None:
+        self._completed_once = False
+        self._update_controls()
+
     def _on_people_mode_changed(self) -> None:
+        self._completed_once = False
         self._people_box.setVisible(self._rb_selected_people.isChecked())
         self._update_controls()
 
     def _select_all_people(self) -> None:
         for i in range(self._people_list.count()):
             self._people_list.item(i).setCheckState(Qt.CheckState.Checked)
-        self._update_controls()
+        self._on_selection_edited()
 
     def _deselect_all_people(self) -> None:
         for i in range(self._people_list.count()):
             self._people_list.item(i).setCheckState(Qt.CheckState.Unchecked)
-        self._update_controls()
+        self._on_selection_edited()
 
     def _selected_person_ids(self) -> Optional[List[int]]:
         if self._rb_all_people.isChecked():
@@ -365,6 +383,7 @@ class ExportPage(QWidget):
         folder = QFileDialog.getExistingDirectory(self, "Choose export destination")
         if not folder:
             return
+        self._completed_once = False
         self._dest_folder = Path(folder)
         self._dest_lbl.setText(folder)
         self._dest_lbl.setToolTip(folder)
@@ -383,6 +402,7 @@ class ExportPage(QWidget):
 
         self._cancel_btn.setVisible(False)
         self._choose_dest_btn.setEnabled(True)
+        self._start_btn.setText("Export again" if self._completed_once else "Start export")
         has_dest = self._dest_folder is not None
         if self._rb_selected_people.isChecked():
             has_people = bool(self._selected_person_ids())
@@ -403,7 +423,7 @@ class ExportPage(QWidget):
         else:
             n = self._estimate_export_count()
             self._summary_lbl.setText(
-                f"Ready to export {n:,} photo{'' if n == 1 else 's'} to {self._dest_folder.name}"
+                f"Ready to export {_photos_phrase(n)} to {self._dest_folder.name}"
             )
 
     def _start_export(self) -> None:
@@ -438,17 +458,19 @@ class ExportPage(QWidget):
         if self._worker is not None:
             self._worker.cancel()
             self._cancel_btn.setEnabled(False)
-            self._progress_detail.setText("Stopping after current file...")
+            self._progress_detail.setText("Stopping after current photo...")
 
-    def _on_progress(self, done: int, total: int, detail: str) -> None:
+    def _on_progress(self, done: int, total: int, _detail: str) -> None:
         if total > 0:
             self._progress.setRange(0, total)
             self._progress.setValue(done)
             self._progress_count_lbl.setText(f"{done:,} of {total:,}")
+            self._progress_detail.setText(
+                f"Copying {done:,} of {total:,} photo{'' if total == 1 else 's'}"
+            )
         else:
             self._progress_count_lbl.setText(f"{done:,}")
-        if detail:
-            self._progress_detail.setText(detail)
+            self._progress_detail.setText(f"Copying {_photos_phrase(done)}")
 
     def _on_finished(self, result: dict) -> None:
         self._running = False
@@ -456,17 +478,20 @@ class ExportPage(QWidget):
         self._progress_count_lbl.setVisible(False)
         self._progress_detail.setVisible(False)
         self._cleanup_worker()
-        self._update_controls()
 
         copied = int(result.get("files_copied", 0))
         dest_path = self._dest_folder
         dest_name = dest_path.name if dest_path else "destination"
-        if result.get("cancelled"):
-            self._summary_lbl.setText(f"Export cancelled ({copied:,} file(s) copied).")
+        cancelled = bool(result.get("cancelled"))
+        self._completed_once = not cancelled
+        self._update_controls()
+
+        if cancelled:
+            self._summary_lbl.setText(f"Export cancelled ({_photos_phrase(copied)} copied).")
             self._mw.show_toast("Export cancelled.")
         else:
             self._summary_lbl.setText(
-                f"Export complete — {copied:,} file(s) saved to {dest_name}."
+                f"Export complete — {_photos_phrase(copied)} saved to {dest_name}."
             )
             open_cb = (
                 (lambda p=dest_path: QDesktopServices.openUrl(QUrl.fromLocalFile(str(p))))
@@ -474,7 +499,7 @@ class ExportPage(QWidget):
                 else None
             )
             self._mw.show_toast(
-                f"Exported {copied:,} file(s) to \"{dest_name}\".",
+                f"Exported {_photos_phrase(copied)} to \"{dest_name}\".",
                 duration_ms=6000,
                 undo_callback=open_cb,
                 action_text="Open folder",

@@ -308,9 +308,11 @@ def test_similar_empty_ranked_results_and_query_switch(tmp_path):
     assert len(sims) == 1
     assert 95 < sims[0] <= 99
 
-    # Picker disambiguates duplicate person names (e.g. "Alice 1", "Alice 2")
+    # Picker shows 1 entry per person (exact label match, named first)
     chip_labels = [ch.findChildren(QLabel)[1].fullText() for ch in sim_page._picker_chips]
     assert len(chip_labels) == len(set(chip_labels))
+    assert "Alice" in chip_labels
+    assert sim_page._query_name.text() in chip_labels
 
     # Switch query to Bob (fid2) -> no close matches -> friendly empty match message
     sim_page._select_query_face(fid2)

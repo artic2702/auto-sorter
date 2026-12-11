@@ -305,8 +305,11 @@ class PhotoViewer(QWidget):
         self._info_details_lbl.setVisible(False)
         drawer_layout.addWidget(self._info_details_lbl)
 
+        drawer_layout.addSpacing(4)
         self._people_hdr = QLabel("People in photo")
-        self._people_hdr.setStyleSheet("font-size: 12px; font-weight: 600; color: #f3f3f4; margin-top: 4px;")
+        self._people_hdr.setContentsMargins(0, 0, 0, 0)
+        self._people_hdr.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._people_hdr.setStyleSheet("font-size: 12px; font-weight: 600; color: #f3f3f4;")
         drawer_layout.addWidget(self._people_hdr)
 
         self._info_people_box = QWidget()

@@ -226,12 +226,12 @@ class PageHeader(QWidget):
 
         self.title_lbl = QLabel(title)
         self.title_lbl.setProperty("role", "pageTitle")
-        self._layout.addWidget(self.title_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self._layout.addWidget(self.title_lbl, alignment=Qt.AlignmentFlag.AlignBaseline)
 
         self.count_lbl = QLabel(count_text)
         self.count_lbl.setProperty("role", "caption")
         self.count_lbl.setVisible(bool(count_text))
-        self._layout.addWidget(self.count_lbl, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self._layout.addWidget(self.count_lbl, alignment=Qt.AlignmentFlag.AlignBaseline)
 
         self._layout.addStretch(1)
 

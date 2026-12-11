@@ -10,6 +10,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from autosorter.app.main_window import MainWindow
+from autosorter.app.people_panel import MergePersonDialog, _merge_with_undo
 from autosorter.core.db import Database
 
 
@@ -137,6 +138,28 @@ def test_people_grid_inline_rename_hide_undo_and_detail(tmp_path):
     app.processEvents()
     assert people_page._stack.currentWidget() is people_page._detail_view
     assert people_page._detail_view._face_view.model().rowCount() == 1
+    people_page._show_grid_view()
+    app.processEvents()
+
+    # MergePersonDialog: fixed 420 px opaque card, disabled Merge until row selected, all rows inside scroll area
+    dlg = MergePersonDialog(pid1, "Grandpa", photos_dir / ".autosorter", people_page)
+    assert dlg._card.width() == 420
+    assert dlg._merge_btn.isEnabled() is False
+    assert len(dlg._rows) == 1
+    dlg._rows[0].selected.emit(pid2, "Alice")
+    assert dlg._merge_btn.isEnabled() is True
+    assert dlg.get_selected_target_id() == pid2
+    dlg.close()
+
+    # Merge + Undo restores both people
+    src_name, dst_name, undo_fn = _merge_with_undo(photos_dir / ".autosorter", pid1, pid2)
+    people_page.load_persons()
+    assert len(people_page._cards) == 1
+    people_page._show_merge_toast(f'Merged "{src_name}" into "{dst_name}".', undo_fn)
+    assert win._toast.isVisible() is True
+    win._toast._undo_btn.click()
+    app.processEvents()
+    assert len(people_page._cards) == 2
 
     win.close()
     app.processEvents()

@@ -5,7 +5,6 @@ for a specific face from Photo Viewer.
 
 from __future__ import annotations
 
-from collections import Counter
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -273,8 +272,11 @@ class SimilarPanel(QWidget):
         self._pk_left_btn = QPushButton()
         self._pk_left_btn.setProperty("variant", "icon")
         self._pk_left_btn.setFixedSize(24, 68)
-        self._pk_left_btn.setToolTip("Scroll faces left")
-        self._pk_left_btn.clicked.connect(lambda: self._scroll_picker(-180))
+        self._pk_left_btn.setToolTip("Scroll people left")
+        self._pk_left_btn.clicked.connect(lambda: self._scroll_picker(-84))
+        sp_l = self._pk_left_btn.sizePolicy()
+        sp_l.setRetainSizeWhenHidden(True)
+        self._pk_left_btn.setSizePolicy(sp_l)
         self._pk_left_btn.setVisible(False)
         pk_bar.addWidget(self._pk_left_btn)
 
@@ -302,10 +304,14 @@ class SimilarPanel(QWidget):
         self._pk_right_btn = QPushButton()
         self._pk_right_btn.setProperty("variant", "icon")
         self._pk_right_btn.setFixedSize(24, 68)
-        self._pk_right_btn.setToolTip("Scroll faces right")
-        self._pk_right_btn.clicked.connect(lambda: self._scroll_picker(180))
+        self._pk_right_btn.setToolTip("Scroll people right")
+        self._pk_right_btn.clicked.connect(lambda: self._scroll_picker(84))
+        sp_r = self._pk_right_btn.sizePolicy()
+        sp_r.setRetainSizeWhenHidden(True)
+        self._pk_right_btn.setSizePolicy(sp_r)
         self._pk_right_btn.setVisible(False)
         pk_bar.addWidget(self._pk_right_btn)
+        pk_bar.addStretch(1)
 
         pk_lay.addLayout(pk_bar)
         c_lay.addWidget(self._picker_section)
@@ -365,11 +371,20 @@ class SimilarPanel(QWidget):
         self._content.setWidget(body)
         root.addWidget(self._content, stretch=1)
 
+    def _sync_picker_viewport(self) -> None:
+        # Fit an exact number of 78 px chips + 6 px gaps so the last visible avatar never clips
+        w = self._content.viewport().width() if self._content.isVisible() and self._content.viewport().width() > 640 else max(300, self.width() - 36)
+        avail = max(168, w - 12 - 56)
+        whole = max(2, (avail + 6) // 84)
+        exact_w = whole * 78 + max(0, whole - 1) * 6
+        self._picker_scroll.setMaximumWidth(exact_w)
+
     def _scroll_picker(self, delta: int) -> None:
         sb = self._picker_scroll.horizontalScrollBar()
         sb.setValue(max(0, min(sb.maximum(), sb.value() + delta)))
 
     def _update_picker_arrows(self) -> None:
+        self._sync_picker_viewport()
         sb = self._picker_scroll.horizontalScrollBar()
         scrollable = sb.maximum() > 2
         self._pk_left_btn.setVisible(scrollable)
@@ -435,54 +450,74 @@ class SimilarPanel(QWidget):
                     self._header.set_count("")
                     return
 
-                # Populate horizontally scrollable face picker strip
+                # Populate horizontally scrollable picker: ONE entry per person (named first, then unnamed)
                 if self._mw is not None:
                     self._picker_section.setVisible(True)
                     candidates: List[Any] = []
-                    seen_f = set()
-                    for p in all_persons:
-                        if p["cover_face_id"]:
-                            cf = db.get_face_by_id(p["cover_face_id"])
-                            if cf and cf["embedding"] is not None:
-                                candidates.append((cf, p_labels.get(p["id"], "Unnamed")))
-                                seen_f.add(cf["id"])
-                        if len(candidates) >= 16:
-                            break
-                    for f in all_faces:
-                        if len(candidates) >= 16:
-                            break
-                        if f["id"] not in seen_f:
-                            pid = face_pid_map.get(f["id"])
-                            lbl = p_labels.get(pid, "Unassigned") if pid else "Unassigned"
-                            candidates.append((f, lbl))
-                            seen_f.add(f["id"])
-                    if query_face["id"] not in seen_f:
-                        pid = query_face["person_id"]
-                        lbl = p_labels.get(pid, "Selected") if pid else "Selected"
-                        candidates.insert(0, (query_face, lbl))
-
-                    counts = Counter(base_lbl for _f, base_lbl in candidates)
-                    seen_lbl: Counter = Counter()
-                    for cf, base_lbl in candidates:
-                        if counts[base_lbl] > 1:
-                            seen_lbl[base_lbl] += 1
-                            n = seen_lbl[base_lbl]
-                            disp = (
-                                f"{base_lbl} ({n})"
-                                if base_lbl[-1].isdigit()
-                                else f"{base_lbl} {n}"
-                            )
+                    seen_pids = set()
+                    # Named people first, then unnamed people
+                    ordered_persons = sorted(
+                        all_persons,
+                        key=lambda p: (
+                            0 if p["name_is_user_set"] else 1,
+                            p_labels.get(p["id"], "").lower(),
+                            p["id"],
+                        ),
+                    )
+                    emb_by_fid = {f["id"]: f for f in all_faces}
+                    for p in ordered_persons:
+                        pid = p["id"]
+                        rep_face = None
+                        cfid = p["cover_face_id"]
+                        if cfid and cfid in emb_by_fid:
+                            rep_face = emb_by_fid[cfid]
                         else:
-                            disp = base_lbl
+                            # Fallback to highest-quality embedded face of this person
+                            p_faces = [
+                                f for f in all_faces if face_pid_map.get(f["id"]) == pid
+                            ]
+                            if p_faces:
+                                rep_face = max(p_faces, key=lambda f: f["quality"] or 0.0)
+                        if rep_face is not None:
+                            lbl = p_labels.get(pid, "Unnamed")
+                            candidates.append((pid, rep_face, lbl))
+                            seen_pids.add(pid)
+
+                    # Only fall back to unassigned faces if < 2 grouped people exist
+                    if len(candidates) < 2:
+                        unk_idx = 1
+                        for f in all_faces:
+                            pid = face_pid_map.get(f["id"])
+                            if pid is None:
+                                candidates.append((None, f, f"Unassigned {unk_idx}"))
+                                unk_idx += 1
+                            if len(candidates) >= 16:
+                                break
+
+                    q_pid = query_face["person_id"]
+                    if q_pid is None or q_pid not in seen_pids:
+                        lbl = (
+                            p_labels.get(q_pid, "Unassigned face")
+                            if q_pid
+                            else "Unassigned face"
+                        )
+                        if not any(cf["id"] == query_face["id"] for _p, cf, _l in candidates):
+                            candidates.insert(0, (q_pid, query_face, lbl))
+
+                    for pid, cf, disp in candidates:
                         fname, taken = img_meta.get(cf["image_id"], ("", ""))
                         tip_parts = [p for p in (disp, fname, taken) if p]
+                        is_sel = (
+                            (q_pid is not None and pid == q_pid)
+                            or cf["id"] == self._query_face_id
+                        )
                         chip = _FacePickerChip(
                             cf["id"],
                             disp,
                             cf["thumb_path"],
-                            selected=(cf["id"] == self._query_face_id),
+                            selected=is_sel,
                             tooltip=" · ".join(tip_parts),
-                            avatar_name=base_lbl,
+                            avatar_name=disp,
                         )
                         chip.clicked.connect(self._select_query_face)
                         self._picker_chips.append(chip)
@@ -651,3 +686,6 @@ class SimilarPanel(QWidget):
         self._apply_theme(t)
         for chip in self._picker_chips:
             chip.set_selected(chip._face_id == self._query_face_id)
+
+    def _relayout_on_show(self) -> None:
+        self._update_picker_arrows()

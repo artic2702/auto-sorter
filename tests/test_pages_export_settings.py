@@ -100,10 +100,17 @@ def test_export_three_steps_progress_and_toast(tmp_path):
     app.processEvents()
 
     assert exp._running is False
+    assert exp._start_btn.text() == "Export again"
+    assert exp._footer.isVisible() is True
     assert win._toast.isVisible() is True
     assert win._toast._undo_btn.isVisible() is True
     assert win._toast._undo_btn.text() == "Open folder"
+    assert "photo" in exp._summary_lbl.text() and "file(s)" not in exp._summary_lbl.text()
     assert (export_dest / "Alice").is_dir() or export_dest.exists()
+
+    # Progress wording uses "Copying X of Y photos"
+    exp._on_progress(1, 2, "ignored_raw_path.jpg")
+    assert exp._progress_detail.fullText() == "Copying 1 of 2 photos"
 
     win.close()
     app.processEvents()

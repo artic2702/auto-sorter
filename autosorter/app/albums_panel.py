@@ -597,11 +597,11 @@ class AlbumsPanel(QWidget):
 
         self._detail_title = QLabel("")
         self._detail_title.setProperty("role", "pageTitle")
-        d_hdr.addWidget(self._detail_title)
+        d_hdr.addWidget(self._detail_title, alignment=Qt.AlignmentFlag.AlignBaseline)
 
         self._detail_count = QLabel("")
         self._detail_count.setProperty("role", "caption")
-        d_hdr.addWidget(self._detail_count, alignment=Qt.AlignmentFlag.AlignBottom)
+        d_hdr.addWidget(self._detail_count, alignment=Qt.AlignmentFlag.AlignBaseline)
         d_hdr.addStretch(1)
 
         self._detail_remove_btn = QPushButton("Remove selected")
