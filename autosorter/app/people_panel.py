@@ -445,6 +445,83 @@ def bulk_unassign_faces(data_folder: Path, face_ids: Sequence[int]) -> int:
     return len(unique_ids)
 
 
+def confirm_delete_faces(parent: Optional[QWidget], count: int) -> bool:
+    """Confirm permanent face removal without deleting original photo files."""
+    if count <= 0:
+        return False
+    noun = "this face detection" if count == 1 else f"{count} face detections"
+    title = "Remove Face Permanently" if count == 1 else "Remove Faces Permanently"
+    reply = QMessageBox.question(
+        parent,
+        title,
+        f"Permanently remove {noun}? Your original photo files will not be deleted.",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+    )
+    return reply == QMessageBox.StandardButton.Yes
+
+
+def bulk_delete_faces(data_folder: Path, face_ids: Sequence[int]) -> int:
+    """Permanently delete unwanted/non-face detections while guarding against re-detection."""
+    unique_ids = list(dict.fromkeys(int(fid) for fid in face_ids if fid is not None))
+    if not unique_ids:
+        return 0
+
+    face_thumbs_root = (data_folder / "face_thumbs").resolve()
+    removed = 0
+    candidate_thumbs: List[Path] = []
+    with Database(data_folder / "library.db") as db:
+        old_pids: set[int] = set()
+        affected_image_ids: set[int] = set()
+        for fid in unique_ids:
+            row = db.get_face_by_id(fid)
+            if not row:
+                continue
+            removed += 1
+            affected_image_ids.add(int(row["image_id"]))
+            if row["person_id"] is not None:
+                old_pids.add(int(row["person_id"]))
+            if row["thumb_path"]:
+                candidate_thumbs.append(Path(row["thumb_path"]))
+
+        if removed == 0:
+            return 0
+
+        placeholders = ",".join("?" for _ in unique_ids)
+        with db.transaction():
+            db._conn.execute(
+                f"DELETE FROM faces WHERE id IN ({placeholders})",
+                unique_ids,
+            )
+            # Keep a sentinel row on images left with 0 faces so future scans won't re-detect them.
+            for img_id in affected_image_ids:
+                cnt = db._conn.execute(
+                    "SELECT COUNT(*) FROM faces WHERE image_id = ?",
+                    (img_id,),
+                ).fetchone()[0]
+                if cnt == 0:
+                    db.mark_no_faces(img_id)
+
+        for pid in old_pids:
+            db.recompute_person_centroid(pid)
+
+        for tp in candidate_thumbs:
+            try:
+                resolved = tp.resolve()
+                if face_thumbs_root not in resolved.parents:
+                    continue
+                still_used = db._conn.execute(
+                    "SELECT 1 FROM faces WHERE thumb_path = ? LIMIT 1",
+                    (str(tp),),
+                ).fetchone()
+                if still_used is None and resolved.is_file():
+                    resolved.unlink()
+            except OSError:
+                pass
+
+    return removed
+
+
 def recheck_unassigned_faces(
     data_folder: Path,
     min_sim: float = 0.48,
@@ -1017,6 +1094,11 @@ class PersonDetailPanel(QWidget):
         self._bar_unassign_btn.clicked.connect(self._on_bulk_unassign)
         bar_lay.addWidget(self._bar_unassign_btn)
 
+        self._bar_remove_btn = QPushButton("Remove")
+        self._bar_remove_btn.setToolTip("Permanently remove selected face detections")
+        self._bar_remove_btn.clicked.connect(self._on_bulk_delete)
+        bar_lay.addWidget(self._bar_remove_btn)
+
         self._bar_shift_btn = QPushButton("Shift to person...")
         self._bar_shift_btn.setProperty("variant", "primary")
         self._bar_shift_btn.clicked.connect(self._on_bulk_shift)
@@ -1151,6 +1233,26 @@ class PersonDetailPanel(QWidget):
             noun = "photo" if moved == 1 else "photos"
             self.merged.emit(f"Moved {moved} {noun} to Unassigned Faces.", None)
 
+    def _on_bulk_delete(self) -> None:
+        if self._data_folder is None or self._person is None:
+            return
+        sel = self._face_view.selected_faces()
+        if not sel:
+            return
+        self._delete_faces([int(f["id"]) for f in sel])
+
+    def _delete_faces(self, face_ids: Sequence[int]) -> None:
+        if self._data_folder is None or not face_ids:
+            return
+        if not confirm_delete_faces(self, len(face_ids)):
+            return
+        removed = bulk_delete_faces(self._data_folder, face_ids)
+        if removed > 0:
+            self._clear_selection()
+            self._reload_data()
+            noun = "face" if removed == 1 else "faces"
+            self.merged.emit(f"Permanently removed {removed} {noun}.", None)
+
     def eventFilter(self, obj, event) -> bool:
         if obj is self._name_edit:
             if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
@@ -1216,10 +1318,12 @@ class PersonDetailPanel(QWidget):
         menu = QMenu(self)
         shift_multi_act = None
         unassign_multi_act = None
+        delete_multi_act = None
         if multi_selected:
             n = len(selected)
             shift_multi_act = menu.addAction(f"Shift {n} selected to person...")
             unassign_multi_act = menu.addAction(f"Not this person ({n} selected)")
+            delete_multi_act = menu.addAction(f"Remove {n} selected faces...")
             menu.addSeparator()
 
         view_act = menu.addAction("View full photo")
@@ -1229,12 +1333,15 @@ class PersonDetailPanel(QWidget):
         menu.addSeparator()
         cover_act = menu.addAction("Set as cover photo")
         unassign_act = menu.addAction("Not this person")
+        delete_act = menu.addAction("Remove face permanently...")
 
         act = menu.exec(self._face_view.viewport().mapToGlobal(pos))
         if shift_multi_act is not None and act == shift_multi_act:
             self._on_bulk_shift()
         elif unassign_multi_act is not None and act == unassign_multi_act:
             self._on_bulk_unassign()
+        elif delete_multi_act is not None and act == delete_multi_act:
+            self._on_bulk_delete()
         elif act == view_act:
             self._open_full_photo(face_id)
         elif act == new_act:
@@ -1245,6 +1352,8 @@ class PersonDetailPanel(QWidget):
             self._set_cover_face(face_id)
         elif act == unassign_act:
             self._unassign_face(face_id)
+        elif act == delete_act:
+            self._delete_faces([face_id])
 
     def _open_full_photo(self, face_id: int) -> None:
         if self._data_folder is None:

@@ -38,7 +38,9 @@ from autosorter.app.icons import get_icon, get_icon_pixmap
 from autosorter.app.people_panel import (
     MoveFaceDialog,
     SelectableFaceView,
+    bulk_delete_faces,
     bulk_reassign_faces,
+    confirm_delete_faces,
     recheck_unassigned_faces,
 )
 from autosorter.app.photo_grid import GRID_THUMB_SIZE, PhotoGridModel, PhotoGridView
@@ -644,6 +646,11 @@ class AlbumsPanel(QWidget):
         self._face_all_btn.clicked.connect(self._detail_face_view.select_all_faces)
         fbar_lay.addWidget(self._face_all_btn)
 
+        self._face_remove_btn = QPushButton("Remove")
+        self._face_remove_btn.setToolTip("Permanently remove selected face detections")
+        self._face_remove_btn.clicked.connect(self._on_bulk_delete_unknown)
+        fbar_lay.addWidget(self._face_remove_btn)
+
         self._face_shift_btn = QPushButton("Shift to person...")
         self._face_shift_btn.setProperty("variant", "primary")
         self._face_shift_btn.clicked.connect(self._on_bulk_shift_unknown)
@@ -1089,6 +1096,25 @@ class AlbumsPanel(QWidget):
                     noun = "face" if moved == 1 else "faces"
                     self._mw.show_toast(f"Shifted {moved} {noun} to \"{dest_name}\".")
 
+    def _on_bulk_delete_unknown(self) -> None:
+        sel = self._detail_face_view.selected_faces()
+        if not sel:
+            return
+        self._delete_unknown_faces([int(f["id"]) for f in sel])
+
+    def _delete_unknown_faces(self, face_ids: List[int]) -> None:
+        if self._data_folder is None or not face_ids:
+            return
+        if not confirm_delete_faces(self, len(face_ids)):
+            return
+        removed = bulk_delete_faces(self._data_folder, face_ids)
+        if removed > 0:
+            self._open_album("smart", "unknown")
+            if self._mw:
+                self._mw._update_library_summary()
+                noun = "face" if removed == 1 else "faces"
+                self._mw.show_toast(f"Permanently removed {removed} {noun}.")
+
     def _on_recheck_unknown_clicked(self) -> None:
         if self._data_folder is None:
             return
@@ -1130,14 +1156,21 @@ class AlbumsPanel(QWidget):
 
         menu = QMenu(self)
         shift_multi_act = None
+        delete_multi_act = None
         if multi_selected:
-            shift_multi_act = menu.addAction(f"Shift {len(selected)} selected to person...")
+            n = len(selected)
+            shift_multi_act = menu.addAction(f"Shift {n} selected to person...")
+            delete_multi_act = menu.addAction(f"Remove {n} selected faces...")
             menu.addSeparator()
         view_act = menu.addAction("View full photo")
         assign_act = menu.addAction("Assign to person...")
+        menu.addSeparator()
+        delete_act = menu.addAction("Remove face permanently...")
         act = menu.exec(self._detail_face_view.viewport().mapToGlobal(pos))
         if shift_multi_act is not None and act == shift_multi_act:
             self._on_bulk_shift_unknown()
+        elif delete_multi_act is not None and act == delete_multi_act:
+            self._on_bulk_delete_unknown()
         elif act == view_act:
             self._on_unknown_face_clicked(idx)
         elif act == assign_act:
@@ -1152,3 +1185,5 @@ class AlbumsPanel(QWidget):
                     self._mw._update_library_summary()
                     if moved > 0:
                         self._mw.show_toast(f"Shifted 1 face to \"{dest_name}\".")
+        elif act == delete_act:
+            self._delete_unknown_faces([int(face["id"])])

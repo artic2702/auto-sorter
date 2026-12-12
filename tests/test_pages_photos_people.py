@@ -245,5 +245,25 @@ def test_person_detail_multi_select_shift_and_unassign(tmp_path):
     with Database(data_dir / "library.db") as db:
         assert len(db.get_unknown_faces()) == 1
 
+    # Permanently remove 1 face from Alice (pid2) via PersonDetailPanel
+    from PySide6.QtWidgets import QMessageBox
+
+    people_page.open_person(pid2)
+    app.processEvents()
+    assert detail._face_view.model().rowCount() == 3
+    detail._select_btn.setChecked(True)
+    detail._face_view.selectionModel().select(
+        detail._face_view.model().index(0),
+        detail._face_view.selectionModel().SelectionFlag.Select,
+    )
+    app.processEvents()
+    with patch("PySide6.QtWidgets.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+        detail._on_bulk_delete()
+    app.processEvents()
+    assert detail._face_view.model().rowCount() == 2
+    with Database(data_dir / "library.db") as db:
+        assert len(db.get_faces_for_person(pid2)) == 2
+        assert len(db.get_unknown_faces()) == 1
+
     win.close()
     app.processEvents()

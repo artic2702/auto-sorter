@@ -521,6 +521,26 @@ def test_albums_unassigned_recheck_and_multi_select_shift(tmp_path):
     assert albums_page._detail_face_view.model().rowCount() == 1
     with Database(data_dir / "library.db") as db:
         assert len(db.get_faces_for_person(bob_id)) == 3
+        before_needs = db.count_images_needing_detection()
+
+    # Permanently remove the remaining unassigned face (confirmation Yes)
+    from PySide6.QtWidgets import QMessageBox
+
+    rem_face = albums_page._detail_face_view.model().index(0).data(Qt.ItemDataRole.UserRole)
+    albums_page._detail_face_view.select_all_faces()
+    app.processEvents()
+    with patch("PySide6.QtWidgets.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+        albums_page._on_bulk_delete_unknown()
+    app.processEvents()
+
+    assert albums_page._detail_face_view.isVisible() is False
+    assert albums_page._detail_empty.isVisible() is True
+    with Database(data_dir / "library.db") as db:
+        assert len(db.get_unknown_faces()) == 0
+        # Sentinel keeps image marked as detected so re-scans never bring the face back
+        assert db.count_images_needing_detection() == before_needs
+        img_row = db.get_image_by_id(rem_face["image_id"])
+        assert img_row is not None and os.path.isfile(img_row["path"])
 
     win.close()
     app.processEvents()

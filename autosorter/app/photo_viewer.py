@@ -474,7 +474,8 @@ class PhotoViewer(QWidget):
                     fresh = []
                     for f in self._faces:
                         ref = db.get_face_by_id(f["id"])
-                        fresh.append(ref if ref else f)
+                        if ref is not None and ref["det_score"] >= 0:
+                            fresh.append(ref)
                     self._faces = fresh
                 all_names = person_label_map(db.get_all_persons())
                 for f in self._faces:
@@ -755,6 +756,8 @@ class PhotoViewer(QWidget):
         )
         menu.addSeparator()
         similar_act = menu.addAction("Find similar faces")
+        menu.addSeparator()
+        delete_act = menu.addAction("Remove face permanently...")
 
         action = menu.exec(global_pos)
         if action == assign_act:
@@ -793,6 +796,14 @@ class PhotoViewer(QWidget):
             panel = SimilarPanel(self._data_folder, face_id)
             panel.show()
             self._similar_panels.append(panel)
+        elif action == delete_act:
+            from autosorter.app.people_panel import bulk_delete_faces, confirm_delete_faces
+
+            if confirm_delete_faces(self, 1):
+                if bulk_delete_faces(self._data_folder, [face_id]) > 0:
+                    self._render_pixmap()
+                    self._update_info_drawer()
+                    self.changed.emit()
 
     # ==================================================================
     # Keyboard & Resize
