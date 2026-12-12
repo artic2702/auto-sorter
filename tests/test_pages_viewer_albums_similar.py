@@ -472,6 +472,22 @@ def test_albums_unassigned_recheck_and_multi_select_shift(tmp_path):
     assert albums_page._detail_select_btn.isVisible() is True
     assert albums_page._detail_face_view.model().rowCount() == 4
 
+    # First click on an unassigned face selects it without opening the viewer;
+    # clicking the already-selected face again opens it full size.
+    fv = albums_page._detail_face_view
+    idx0 = fv.model().index(0)
+    pos0 = fv.visualRect(idx0).center()
+    with patch.object(win, "_open_photo_viewer") as mock_open:
+        QTest.mouseClick(fv.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos0)
+        app.processEvents()
+        assert len(fv.selected_faces()) == 1
+        assert mock_open.call_count == 0
+        QTest.mouseClick(fv.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos0)
+        app.processEvents()
+        assert mock_open.call_count == 1
+    fv.clearSelection()
+    app.processEvents()
+
     # Recheck matches u_match -> Alice
     with patch("PySide6.QtWidgets.QMessageBox.information"):
         albums_page._on_recheck_unknown_clicked()

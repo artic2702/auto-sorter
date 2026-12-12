@@ -771,12 +771,16 @@ class SelectableFaceView(QListView):
         self,
         parent: Optional[QWidget] = None,
         open_on_single_click: bool = False,
+        open_on_second_click: bool = False,
         thumb_size: int = _DETAIL_FACE_SIZE,
     ) -> None:
         super().__init__(parent)
         self._open_on_single_click = open_on_single_click
+        self._open_on_second_click = open_on_second_click
         self.selection_mode_active: bool = False
         self._skip_next_click = False
+        self._was_sole_selected_on_press = False
+        self._opened_on_click = False
 
         self.setViewMode(QListView.ViewMode.IconMode)
         self.setResizeMode(QListView.ResizeMode.Adjust)
@@ -829,27 +833,38 @@ class SelectableFaceView(QListView):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self._skip_next_click = False
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self.selection_mode_active
-            and not (
-                event.modifiers()
-                & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        self._was_sole_selected_on_press = False
+        self._opened_on_click = False
+        if event.button() == Qt.MouseButton.LeftButton:
+            mods = event.modifiers() & (
+                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
             )
-        ):
             idx = self.indexAt(event.position().toPoint())
-            if idx.isValid() and self.selectionModel() is not None:
-                self._skip_next_click = True
-                self.selectionModel().select(idx, self.selectionModel().SelectionFlag.Toggle)
-                event.accept()
-                return
+            if self.selection_mode_active and not mods:
+                if idx.isValid() and self.selectionModel() is not None:
+                    self._skip_next_click = True
+                    self.selectionModel().select(idx, self.selectionModel().SelectionFlag.Toggle)
+                    event.accept()
+                    return
+            elif not mods and idx.isValid() and self.selectionModel() is not None:
+                sel = self.selectionModel().selectedIndexes()
+                self._was_sole_selected_on_press = len(sel) == 1 and sel[0] == idx
         super().mousePressEvent(event)
 
     def _on_clicked(self, index: QModelIndex) -> None:
         if self._skip_next_click:
             self._skip_next_click = False
             return
-        if not self._open_on_single_click or self.selection_mode_active:
+        if self.selection_mode_active:
+            return
+        if self._open_on_second_click and self._was_sole_selected_on_press:
+            self._was_sole_selected_on_press = False
+            self._opened_on_click = True
+            face = index.data(Qt.ItemDataRole.UserRole)
+            if face is not None:
+                self.face_activated.emit(face)
+            return
+        if not self._open_on_single_click:
             return
         if self.selectionModel() and len(self.selectionModel().selectedIndexes()) > 1:
             return
@@ -858,6 +873,9 @@ class SelectableFaceView(QListView):
             self.face_activated.emit(face)
 
     def _on_double_clicked(self, index: QModelIndex) -> None:
+        if self._opened_on_click:
+            self._opened_on_click = False
+            return
         if self._open_on_single_click or self.selection_mode_active:
             return
         face = index.data(Qt.ItemDataRole.UserRole)

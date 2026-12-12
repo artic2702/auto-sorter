@@ -614,7 +614,7 @@ class AlbumsPanel(QWidget):
         d_lay.addWidget(self._detail_photo_grid, stretch=1)
 
         self._detail_face_view = SelectableFaceView(
-            detail, open_on_single_click=True, thumb_size=132
+            detail, open_on_single_click=False, open_on_second_click=True, thumb_size=132
         )
         self._detail_face_view.setGridSize(QSize(138, 138))
         self._detail_face_view.setStyleSheet("QListView { background: transparent; border: none; outline: none; }")
