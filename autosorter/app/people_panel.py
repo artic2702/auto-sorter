@@ -1719,6 +1719,7 @@ class PeoplePanel(QWidget):
         self._cards: List[PersonCard] = []
         self._show_hidden = False
         self._last_cols = 0
+        self._restore_person_id: Optional[int] = None
 
         self._build_ui()
 
@@ -1785,11 +1786,19 @@ class PeoplePanel(QWidget):
     def on_folder_changed(self) -> None:
         self._data_folder = self._mw.data_folder if self._mw else None
         self._show_hidden = False
+        self._restore_person_id = None
         self._detail_view.clear()
         self._show_grid_view()
         self.refresh()
 
     def on_hide(self) -> None:
+        # Remember which person was open so revisiting the page restores it
+        # (memory is still freed by clearing the cards and the face grid model).
+        person = self._detail_view._person
+        if self._stack.currentWidget() is self._detail_view and person is not None:
+            self._restore_person_id = int(person["id"])
+        else:
+            self._restore_person_id = None
         self._clear_cards()
         self._detail_view.clear()
 
@@ -1797,17 +1806,25 @@ class PeoplePanel(QWidget):
         if self._mw is not None:
             self._data_folder = self._mw.data_folder
         self.load_persons()
+        restore_id = getattr(self, "_restore_person_id", None)
+        self._restore_person_id = None
+        if self._stack.currentWidget() is self._detail_view:
+            if restore_id is None and self._detail_view._person is not None:
+                restore_id = int(self._detail_view._person["id"])
+            if restore_id is None or not self.open_person(restore_id):
+                self._show_grid_view()
 
-    def open_person(self, person_id: int) -> None:
-        if self._data_folder is None:
-            return
+    def open_person(self, person_id: int) -> bool:
+        if self._data_folder is None or not (self._data_folder / "library.db").is_file():
+            return False
         with Database(self._data_folder / "library.db") as db:
             person = db.get_person_by_id(person_id)
             if not person:
-                return
+                return False
             faces = db.get_faces_for_person(person_id)
         self._detail_view.load_person(person, faces, self._data_folder)
         self._stack.setCurrentWidget(self._detail_view)
+        return True
 
     def _show_grid_view(self) -> None:
         self._stack.setCurrentIndex(0)

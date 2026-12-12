@@ -686,6 +686,21 @@ class AlbumsPanel(QWidget):
         if self._mw is not None:
             self._data_folder = self._mw.data_folder
         self.load_albums()
+        # Revisiting the page while an album was open: reload that album's
+        # contents (on_hide freed the models) instead of showing an empty grid.
+        if self._stack.currentIndex() == 1 and self._detail_kind:
+            if not self._detail_album_exists(self._detail_kind, self._detail_key):
+                self._show_overview()
+            else:
+                self._open_album(self._detail_kind, self._detail_key)
+
+    def _detail_album_exists(self, kind: str, key: str) -> bool:
+        if self._data_folder is None or not (self._data_folder / "library.db").is_file():
+            return False
+        if kind == "custom":
+            store = self._mw.collections_store if self._mw else None
+            return bool(store) and any(a["id"] == key for a in store.list_albums())
+        return kind == "smart" and key in ("group", "unknown", "docs")
 
     def _show_overview(self) -> None:
         self._clear_face_selection()
