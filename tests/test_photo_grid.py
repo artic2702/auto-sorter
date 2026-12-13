@@ -43,3 +43,6 @@ def test_photo_grid_virtualization():
     assert len(activated_rows) == 1
     assert activated_rows[0]["id"] == 5
     assert activated_rows[0]["path"] == "/fake/img_5.jpg"
+
+    view.close()
+    app.processEvents()
