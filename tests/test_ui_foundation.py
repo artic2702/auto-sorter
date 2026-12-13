@@ -1,5 +1,6 @@
 """Tests for UI foundation: theme, icon cache, collections store, widgets, shell, and Home."""
 import os
+import sys
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -190,3 +191,44 @@ def test_shell_lazy_pages_and_dashboard_states(tmp_path):
 
     win.close()
     app.processEvents()
+
+
+def test_home_recent_grid_hover_and_click_activate_photo():
+    """Hovering/clicking a Home 'Recently added' tile must not raise and must activate the photo."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from autosorter.app.dashboard_page import _EmbeddedPhotoGrid
+    from autosorter.app.photo_grid import PhotoGridModel
+
+    app = QApplication.instance() or QApplication([])
+    rows = [
+        {"id": 1, "thumb_path": "", "path": "a.jpg"},
+        {"id": 2, "thumb_path": "", "path": "b.jpg"},
+    ]
+    grid = _EmbeddedPhotoGrid()
+    grid.setModel(PhotoGridModel(rows, 148))
+    grid.resize(600, 300)
+    grid.sync_height(600)
+    grid.show()
+    app.processEvents()
+
+    activated = []
+    grid.photo_activated.connect(activated.append)
+    center = grid.visualRect(grid.model().index(0)).center()
+
+    errors = []
+    old_hook = sys.excepthook
+    # Qt swallows Python exceptions raised inside virtual event handlers and routes them
+    # to sys.excepthook, so capture them here to turn them into a test failure.
+    sys.excepthook = lambda et, ev, tb: errors.append(ev)
+    try:
+        QTest.mouseMove(grid.viewport(), center)
+        QTest.mouseClick(grid.viewport(), Qt.MouseButton.LeftButton, pos=center)
+        app.processEvents()
+    finally:
+        sys.excepthook = old_hook
+        grid.close()
+
+    assert errors == [], f"event handler raised: {errors!r}"
+    assert len(activated) == 1 and activated[0]["id"] == 1

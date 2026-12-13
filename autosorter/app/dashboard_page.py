@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import logging
 import math
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
 
 from PySide6.QtCore import QModelIndex, QRect, QSize, Qt, Signal
@@ -26,6 +25,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QListView,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -156,6 +156,18 @@ class _EmbeddedPhotoGrid(PhotoGridView):
 
     def wheelEvent(self, event) -> None:
         event.ignore()
+
+    # Home uses _RoundedThumbDelegate, which has no favorite heart, so the heart hit-testing
+    # in PhotoGridView's mouse handlers (tile_rect_for_option/_heart_rect) must be skipped.
+    def mouseMoveEvent(self, event) -> None:
+        idx = self.indexAt(event.position().toPoint())
+        self.set_hovered_row(idx.row() if idx.isValid() else -1)
+        self.setToolTip("")
+        QListView.mouseMoveEvent(self, event)
+
+    def mousePressEvent(self, event) -> None:
+        self._skip_next_click_activation = False
+        QListView.mousePressEvent(self, event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
