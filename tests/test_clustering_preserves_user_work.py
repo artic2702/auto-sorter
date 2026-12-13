@@ -127,3 +127,69 @@ def test_rerun_without_any_user_work_does_not_duplicate_people(lib):
     for _ in range(3):
         run_graph_clustering(lib.db)
     assert lib.db.count_persons() == 2
+
+
+def test_person_created_with_a_name_is_user_set_and_survives_recluster(lib):
+    """create_person_for_face(name) must mark the name user-set so clustering protects it."""
+    face = lib.add("C")
+    pid = lib.db.create_person_for_face(face, "  Rohan ")
+
+    row = lib.db.get_person_by_id(pid)
+    assert row["display_name"] == "Rohan"
+    assert row["name_is_user_set"] == 1
+
+    run_graph_clustering(lib.db)
+
+    row = lib.db.get_person_by_id(pid)
+    assert row is not None and row["display_name"] == "Rohan"
+    face_row = lib.db.get_face_by_id(face)
+    assert face_row["person_id"] == pid and face_row["assign_source"] == "user"
+
+
+def test_person_created_without_a_name_is_not_user_set(lib):
+    face = lib.add("C")
+    pid = lib.db.create_person_for_face(face)  # auto name
+    row = lib.db.get_person_by_id(pid)
+    assert row["display_name"].startswith("Person ")
+    assert row["name_is_user_set"] == 0
+
+
+def test_two_new_clusters_sharing_photos_do_not_both_join_one_protected_person(lib):
+    """Co-occurrence firewall for protected persons.
+
+    Two new, mutually dissimilar clusters X and Y are each similar enough to the named
+    person (cos ~0.6) to be attached to her, and they share photos (every photo contains
+    one X face and one Y face). Only one of them may join her; the other would put two
+    faces from the same photo into one person.
+    """
+    rng = np.random.default_rng(7)
+    a = lib.base["A"] / np.linalg.norm(lib.base["A"])
+    o1 = rng.normal(size=128)
+    o1 -= (o1 @ a) * a
+    o1 /= np.linalg.norm(o1)
+    o2 = rng.normal(size=128)
+    o2 -= (o2 @ a) * a + (o2 @ o1) * o1
+    o2 /= np.linalg.norm(o2)
+    # Scale so the lib's small per-face noise stays small relative to the vector.
+    lib.base["X"] = 10 * (0.6 * a + 0.8 * o1)
+    lib.base["Y"] = 10 * (0.6 * a + 0.8 * o2)  # cos(X, Y) = 0.36, below the graph threshold
+
+    mom = lib.person_of(lib.a[0])
+    lib.db.rename_person(mom, "Mom")
+
+    shared_faces = []
+    for i in range(6):
+        img = lib.db.upsert_image(f"/shared{i}.jpg", 1, 1.0, status="processed")
+        shared_faces.append((lib.add("X", img), lib.add("Y", img)))
+
+    run_graph_clustering(lib.db)
+
+    dup = lib.db._conn.execute(
+        "SELECT image_id FROM faces WHERE person_id IS NOT NULL "
+        "GROUP BY person_id, image_id HAVING COUNT(*) > 1"
+    ).fetchall()
+    assert dup == [], "two faces from one photo ended up in the same person"
+    assert lib.db.get_person_by_id(mom)["display_name"] == "Mom"
+    # Exactly one of the two look-alike clusters joined Mom; the other became its own person.
+    joined = sum(1 for fx, fy in shared_faces for f in (fx, fy) if lib.person_of(f) == mom)
+    assert joined == 6

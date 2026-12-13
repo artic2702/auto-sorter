@@ -14,15 +14,11 @@ M4 tests: person clustering, database person operations, rename persistence.
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 from autosorter.core.cluster import (
     AssignAction,
     ClusterEngine,
     MIN_QUALITY_FOR_CLUSTERING,
-    T_HIGH,
-    T_REVIEW,
-    MARGIN_MIN,
     pick_cover_faces,
     consolidate_clusters,
     recluster_all_auto_faces,
@@ -103,10 +99,10 @@ class TestPersonsTable:
         db = Database(tmp_path / "test.db")
         pid = db.insert_person("Person 1", _emb_bytes(), face_count=1)
 
-        db.rename_person(pid, "Arnav")
+        db.rename_person(pid, "Alex")
 
         person = db.get_person_by_id(pid)
-        assert person["display_name"] == "Arnav"
+        assert person["display_name"] == "Alex"
         assert person["name_is_user_set"] == 1
         db.close()
 
@@ -162,7 +158,7 @@ class TestPersonsTable:
         img_id = db.upsert_image("photo.jpg", 100, 1.0, status="processed")
 
         f1 = db.insert_face(img_id, 10, 10, 80, 100, 0.9, quality=0.8)
-        f2 = db.insert_face(img_id, 200, 10, 80, 100, 0.85, quality=0.6)
+        _f2 = db.insert_face(img_id, 200, 10, 80, 100, 0.85, quality=0.6)
         f3 = db.insert_face(img_id, 400, 10, 80, 100, 0.88, quality=0.7)
 
         pid = db.insert_person("Person 1", _emb_bytes(), face_count=2)
@@ -181,7 +177,7 @@ class TestPersonsTable:
         img_id = db.upsert_image("photo.jpg", 100, 1.0, status="processed")
 
         # Face with embedding, no person → unassigned
-        f1 = _insert_face_with_embedding(db, img_id, seed=1)
+        _f1 = _insert_face_with_embedding(db, img_id, seed=1)
         # Face with embedding, assigned → not counted
         f2 = _insert_face_with_embedding(db, img_id, seed=2)
         pid = db.insert_person("P", _emb_bytes(), face_count=1)
@@ -311,11 +307,11 @@ class TestClusterEngine:
 
         # Get the original centroid
         person = db.get_person_by_id(r1.person_id)
-        original_centroid = FaceRecognizer.bytes_to_embedding(person["centroid"])
+        _original_centroid = FaceRecognizer.bytes_to_embedding(person["centroid"])
 
         # Create a second face with same embedding (will be assigned to same person)
         f2 = _insert_face_with_embedding(db, img_id, quality=0.7, seed=42)
-        r2 = engine.process_face(db, db.get_face_by_id(f2))
+        _r2 = engine.process_face(db, db.get_face_by_id(f2))
 
         # Centroid should have been updated
         person_after = db.get_person_by_id(r1.person_id)
@@ -442,9 +438,9 @@ class TestConsolidateClusters:
         f1 = _insert_face_with_embedding(db, img_id, quality=0.8, seed=42)
         f2 = _insert_face_with_embedding(db, img_id, quality=0.8, seed=42)
 
-        pid1 = db.insert_person("Arnav", _emb_bytes(42), face_count=1, cover_face_id=f1)
+        pid1 = db.insert_person("Alex", _emb_bytes(42), face_count=1, cover_face_id=f1)
         pid2 = db.insert_person("Dad", _emb_bytes(42), face_count=1, cover_face_id=f2)
-        db.rename_person(pid1, "Arnav")  # marks name_is_user_set = 1
+        db.rename_person(pid1, "Alex")  # marks name_is_user_set = 1
         db.rename_person(pid2, "Dad")    # marks name_is_user_set = 1
 
         db.assign_face_to_person(f1, pid1, "user", 1.0)

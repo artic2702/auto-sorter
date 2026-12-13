@@ -133,7 +133,7 @@ CREATE TABLE IF NOT EXISTS faces (
 
     -- DETECTION CONFIDENCE: how sure YuNet is that this is a real face.
     -- Range: 0.0 (no confidence) to 1.0 (very confident).
-    -- We filter out anything below 0.7 to avoid false positives
+    -- We filter out anything below 0.75 to avoid false positives
     -- (e.g., a knot on a tree trunk that vaguely looks like a face).
     det_score   REAL NOT NULL,
 
@@ -152,8 +152,7 @@ CREATE TABLE IF NOT EXISTS faces (
     embedding   BLOB,
     -- person_id: which person this face belongs to (filled in M4)
     person_id   INTEGER,
-    -- How the assignment was made: 'auto' (AI decided), 'user' (human corrected),
-    -- or 'review' (confirmed via the review queue)
+    -- How the assignment was made: 'auto' (clustering decided) or 'user' (human corrected)
     assign_source TEXT,
     -- Confidence of the person assignment (0.0-1.0)
     assign_conf REAL
@@ -278,7 +277,8 @@ class Database:
 
         # --- Store schema version ---
         # "INSERT OR IGNORE" means: insert only if the key doesn't exist yet.
-        # On a fresh DB this sets version="1". On an existing DB it does nothing.
+        # On a fresh DB this stores the legacy schema_version marker (_SCHEMA_VERSION); the
+        # authoritative version is PRAGMA user_version (see _migrate). Existing DBs: no-op.
         self._conn.execute(
             "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
             ("schema_version", _SCHEMA_VERSION),
@@ -303,8 +303,11 @@ class Database:
 
     @contextlib.contextmanager
     def transaction(self):
-        # Never call db._conn.commit() inside a transaction() block. A transaction must be used from one thread at a time (each thread uses its own Database instance).
-        """All-or-nothing block; nestable. Commits at the outermost exit, rolls back on any exception."""
+        """All-or-nothing block; nestable. Commits at the outermost exit, rolls back on any exception.
+
+        Never call db._conn.commit() inside a transaction() block. A transaction must be used
+        from one thread at a time (each thread uses its own Database instance).
+        """
         if self._tx_depth > 0:
             self._tx_depth += 1
             try:
@@ -359,7 +362,7 @@ class Database:
         Returns:
             The row ID of the inserted/updated image.
         """
-        cursor = self._conn.execute(
+        self._conn.execute(
             """
             INSERT INTO images
                 (path, size, mtime, sha256, width, height, taken_at,
@@ -595,8 +598,9 @@ class Database:
         via a special marker). This prevents re-running detection on
         images we've already processed.
 
-        For images with no faces, we store a marker in the images table
-        (face_count column) so we know detection was run but found nothing.
+        For images with no faces, we store a sentinel row in the faces table
+        (det_score = -1.0, see mark_no_faces) so we know detection was run but
+        found nothing.
         """
         cursor = self._conn.execute(
             "SELECT COUNT(*) FROM faces WHERE image_id = ?",
@@ -825,6 +829,7 @@ class Database:
         centroid_bytes: bytes,
         face_count: int = 0,
         cover_face_id: Optional[int] = None,
+        name_is_user_set: int = 0,
     ) -> int:
         """
         Create a new person (cluster) in the database.
@@ -838,6 +843,8 @@ class Database:
             centroid_bytes: The 128×f32 centroid embedding as raw bytes.
             face_count:     Initial face count (usually 1 for a new person).
             cover_face_id:  The face to use as the card thumbnail.
+            name_is_user_set: 1 if the user explicitly chose display_name (protects the
+                            person from being renamed/merged away by auto clustering).
 
         Returns:
             The auto-generated person ID.
@@ -845,10 +852,10 @@ class Database:
         cursor = self._conn.execute(
             """
             INSERT INTO persons
-                (display_name, centroid, face_count, cover_face_id)
-            VALUES (?, ?, ?, ?)
+                (display_name, centroid, face_count, cover_face_id, name_is_user_set)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (display_name, centroid_bytes, face_count, cover_face_id),
+            (display_name, centroid_bytes, face_count, cover_face_id, name_is_user_set),
         )
         self._commit()
         return cursor.lastrowid  # type: ignore[return-value]
@@ -911,7 +918,6 @@ class Database:
             source:     How the assignment was made:
                         'auto' = clustering algorithm decided
                         'user' = human explicitly assigned (M5)
-                        'review' = confirmed via review queue (M5)
             confidence: The similarity score that led to this assignment.
         """
         self._conn.execute(
@@ -1208,7 +1214,12 @@ class Database:
 
         old_person_id = face["person_id"]
 
-        if not display_name:
+        # An explicit name means the user chose it: mark it user-set so the UI shows it
+        # and clustering treats the person as protected. Auto names ("Person N") are not.
+        is_user_named = bool(display_name and display_name.strip())
+        if is_user_named:
+            display_name = display_name.strip()
+        else:
             person_number = self.get_next_person_number()
             display_name = f"Person {person_number}"
 
@@ -1217,6 +1228,7 @@ class Database:
             centroid_bytes=face["embedding"],
             face_count=1,
             cover_face_id=face_id,
+            name_is_user_set=1 if is_user_named else 0,
         )
 
         self._conn.execute(
@@ -1345,7 +1357,7 @@ class Database:
 
     @staticmethod
     def _id_list(ids) -> str:
-        """Safe inline list of integer ids for IN (...) clauses ('NULL' when empty)."""
+        """Safe inline list of integer ids for IN (...) clauses ('-1' when empty)."""
         return ",".join(str(int(i)) for i in ids) or "-1"
 
     def get_protected_person_ids(self) -> set:
@@ -1593,7 +1605,8 @@ class Database:
         """
         Set the document/screenshot classification score for an image.
 
-        Called by the document classifier during pipeline Stage 1.
+        Called by the pipeline's detection stage (Stage 2), after face detection so the
+        face count is known.
         Score range: 0.0 (definitely a photo) to 1.0 (definitely a document).
 
         Args:

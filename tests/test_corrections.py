@@ -13,7 +13,6 @@ M5 tests: manual corrections, merge persons, not-this-person, reassign.
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
@@ -61,13 +60,13 @@ class TestMergePersons:
         img_id = db.upsert_image("photo.jpg", 100, 1.0, status="processed")
 
         # Person 1 with 2 faces
-        p1 = db.insert_person("Arnav 1", None, 0)
+        p1 = db.insert_person("Alex 1", None, 0)
         f1 = _insert_face(db, img_id, quality=0.8, seed=1, person_id=p1)
         f2 = _insert_face(db, img_id, quality=0.9, seed=2, person_id=p1)
         db.recompute_person_centroid(p1)
 
         # Person 2 with 1 face
-        p2 = db.insert_person("Arnav 2", None, 0)
+        p2 = db.insert_person("Alex 2", None, 0)
         f3 = _insert_face(db, img_id, quality=0.7, seed=3, person_id=p2)
         db.recompute_person_centroid(p2)
 
@@ -99,7 +98,7 @@ class TestMergePersons:
         db = Database(tmp_path / "test.db")
         img_id = db.upsert_image("photo.jpg", 100, 1.0, status="processed")
 
-        p1 = db.insert_person("Arnav", None, 0)
+        p1 = db.insert_person("Alex", None, 0)
         _insert_face(db, img_id, quality=0.8, seed=1, person_id=p1)
         db.recompute_person_centroid(p1)
 
@@ -116,7 +115,7 @@ class TestUnassignFace:
         db = Database(tmp_path / "test.db")
         img_id = db.upsert_image("photo.jpg", 100, 1.0, status="processed")
 
-        p1 = db.insert_person("Arnav", None, 0)
+        p1 = db.insert_person("Alex", None, 0)
         f1 = _insert_face(db, img_id, quality=0.9, seed=1, person_id=p1)
         f2 = _insert_face(db, img_id, quality=0.7, seed=2, person_id=p1)
         db.recompute_person_centroid(p1)
@@ -142,7 +141,7 @@ class TestUnassignFace:
         db = Database(tmp_path / "test.db")
         img_id = db.upsert_image("photo.jpg", 100, 1.0, status="processed")
 
-        p1 = db.insert_person("Arnav", None, 0)
+        p1 = db.insert_person("Alex", None, 0)
         f1 = _insert_face(db, img_id, quality=0.9, seed=1, person_id=p1)
         db.recompute_person_centroid(p1)
 
@@ -160,13 +159,13 @@ class TestReassignFace:
         db = Database(tmp_path / "test.db")
         img_id = db.upsert_image("photo.jpg", 100, 1.0, status="processed")
 
-        p1 = db.insert_person("Arnav", None, 0)
-        f1 = _insert_face(db, img_id, quality=0.9, seed=1, person_id=p1)
+        p1 = db.insert_person("Alex", None, 0)
+        _f1 = _insert_face(db, img_id, quality=0.9, seed=1, person_id=p1)
         f2 = _insert_face(db, img_id, quality=0.8, seed=2, person_id=p1)
         db.recompute_person_centroid(p1)
 
         p2 = db.insert_person("Dad", None, 0)
-        f3 = _insert_face(db, img_id, quality=0.7, seed=3, person_id=p2)
+        _f3 = _insert_face(db, img_id, quality=0.7, seed=3, person_id=p2)
         db.recompute_person_centroid(p2)
 
         # Move f2 to Person 2
@@ -196,6 +195,7 @@ class TestReassignFace:
         assert p_row["display_name"] == "Rohan"
         assert p_row["cover_face_id"] == f1
         assert p_row["face_count"] == 1
+        assert p_row["name_is_user_set"] == 1  # an explicit name is a user-chosen name
 
         f1_row = db.get_face_by_id(f1)
         assert f1_row["person_id"] == new_pid
@@ -214,8 +214,8 @@ class TestCorrectionsPersistence:
 
         p1 = db.insert_person("Person A", None, 0)
         p2 = db.insert_person("Person B", None, 0)
-        f1 = _insert_face(db, img_id, quality=0.9, seed=1, person_id=p1)
-        f2 = _insert_face(db, img_id, quality=0.8, seed=2, person_id=p2)
+        _f1 = _insert_face(db, img_id, quality=0.9, seed=1, person_id=p1)
+        _f2 = _insert_face(db, img_id, quality=0.8, seed=2, person_id=p2)
         db.recompute_person_centroid(p1)
         db.recompute_person_centroid(p2)
 
@@ -245,12 +245,12 @@ class TestCleanUpPersonAlbum:
 
         # Person 1 anchor (seed 1)
         p1 = db.insert_person("Person 1", None, 0)
-        f1 = _insert_face(db, img1, quality=0.9, seed=1, person_id=p1)
+        _f1 = _insert_face(db, img1, quality=0.9, seed=1, person_id=p1)
         db.recompute_person_centroid(p1)
 
         # Person 2 anchor (seed 2)
         p2 = db.insert_person("Person 2", None, 0)
-        f2 = _insert_face(db, img2, quality=0.9, seed=2, person_id=p2)
+        _f2 = _insert_face(db, img2, quality=0.9, seed=2, person_id=p2)
         db.recompute_person_centroid(p2)
 
         # Misplaced face: has seed 2 (matches Person 2), but was auto-assigned to Person 1 in img3
@@ -282,11 +282,11 @@ class TestCleanUpPersonAlbum:
         img3 = db.upsert_image("photo3.jpg", 100, 1.0, status="processed")
 
         p1 = db.insert_person("Person 1", None, 0)
-        f1 = _insert_face(db, img1, quality=0.9, seed=1, person_id=p1)
+        _f1 = _insert_face(db, img1, quality=0.9, seed=1, person_id=p1)
         db.recompute_person_centroid(p1)
 
         p2 = db.insert_person("Person 2", None, 0)
-        f2 = _insert_face(db, img2, quality=0.9, seed=2, person_id=p2)
+        _f2 = _insert_face(db, img2, quality=0.9, seed=2, person_id=p2)
         db.recompute_person_centroid(p2)
 
         # User locked face into Person 1

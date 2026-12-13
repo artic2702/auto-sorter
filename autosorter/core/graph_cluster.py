@@ -279,7 +279,7 @@ def constrained_chinese_whispers(
     # Initialize deterministic random generator for reproducible node visitation
     rng = np.random.default_rng(config.random_seed)
 
-    for iteration in range(config.max_iterations):
+    for _iteration in range(config.max_iterations):
         # Deterministically shuffle traversal order to avoid directional propagation bias
         order = rng.permutation(n_nodes)
         changes = 0
@@ -583,7 +583,7 @@ def run_graph_clustering(
     peripheral_faces: List[int] = []
 
     next_person_id = 1
-    for label, members in communities.items():
+    for _label, members in communities.items():
         unique_imgs = len(set(image_ids[members]))
         # A community qualifies as a Core Person if it has enough photos across multiple shots
         if len(members) >= min_core_faces and unique_imgs >= min_unique_photos:
@@ -637,7 +637,7 @@ def run_graph_clustering(
             img_to_faces[int(image_ids[idx])].append(idx)
 
         clean_members = []
-        for img_id, face_indices in img_to_faces.items():
+        for _img_id, face_indices in img_to_faces.items():
             if len(face_indices) > 1:
                 # Co-occurrence violation: keep the best face, evict the rest
                 total_violations += 1
@@ -682,7 +682,7 @@ def run_graph_clustering(
                 prot[pid] = (m, {r["image_id"] for r in rows_p})
         touched = set()
 
-        for pid_idx, members in final_person_to_faces.items():
+        for _pid_idx, members in final_person_to_faces.items():
             member_face_ids = face_ids[members].tolist()
             c_embs = embeddings[members]
             centroid = c_embs.mean(axis=0)
@@ -699,6 +699,9 @@ def run_graph_clustering(
             if best_pid is not None:
                 target = best_pid
                 touched.add(target)
+                # Record these photos on the protected person so a later cluster or leftover
+                # face from the same photo cannot also attach to it (co-occurrence firewall).
+                prot[best_pid][1].update(cluster_imgs)
             else:
                 person_number = db.get_next_person_number()
                 target = db.insert_person(
