@@ -7,7 +7,7 @@ When we display a grid of 500 photos, we can't load the full-size originals
 and display those. The original is only loaded when the user clicks to view.
 
 === WHY NOT cv2.imread()? ===
-On Windows, cv2.imread("D:\\Photos\\अर्णव\\pic.jpg") SILENTLY FAILS if the
+On Windows, cv2.imread("D:\\Photos\\परिवार\\pic.jpg") SILENTLY FAILS if the
 path contains non-ASCII characters (Hindi, Chinese, emoji, etc.).
 It returns None with no error message. This is a known OpenCV bug.
 
@@ -54,6 +54,17 @@ THUMB_MAX = 256
 # JPEG quality for thumbnails (0-100). 85 is a good balance between
 # quality and file size. Below 70, you start seeing visible artifacts.
 THUMB_QUALITY = 85
+
+# Largest file we will read into RAM and decode (bytes).
+#
+# Why 512 MiB: the biggest legitimate files this app supports are uncompressed Camera RAW
+# (e.g. a 102 MP Fujifilm .RAF is ~200 MB, a 61 MP Sony .ARW ~125 MB, lossless .DNG up to
+# ~200 MB) -- all well under the cap, so no supported RAW is rejected. Very large
+# uncompressed 16-bit TIFF scans can exceed it; those are skipped (logged, retried at
+# most 3 times by the pipeline) rather than risking an out-of-memory crash on the 4 GB
+# machines this app targets. Pillow's own decompression-bomb limit separately protects
+# against small files that expand to enormous pixel counts.
+_MAX_IMAGE_FILE_BYTES = 512 * 1024 * 1024
 
 # File extensions recognized as Camera RAW
 _RAW_EXTENSIONS = frozenset({
@@ -127,7 +138,7 @@ def _read_image_safe(
     directly at lower resolution (e.g. 4000px cap).
 
     Decoding pipeline:
-      1. np.fromfile() reads raw bytes from disk (handles Unicode paths)
+      1. Path.read_bytes() reads the file once from disk (handles Unicode paths)
       2. RAW path: rawpy embedded preview extraction for .CR2, .NEF, .ARW, .DNG, etc.
       3. PIL path: Image.open() + exif_transpose() for JPEG, PNG, HEIC, etc.
       4. Fallback: cv2.imdecode() for edge cases PIL can't handle
@@ -142,8 +153,18 @@ def _read_image_safe(
         or None if the file couldn't be decoded (corrupt, unsupported format).
     """
     try:
-        # Step 1: Read raw bytes from disk (Unicode path safe)
-        raw_bytes = np.fromfile(file_path, dtype=np.uint8)
+        # Step 1: Read raw bytes from disk (Unicode path safe), exactly once.
+        # Refuse absurdly large files up front instead of loading them into RAM.
+        file_size = os.path.getsize(file_path)
+        if file_size == 0:
+            return None
+        if file_size > _MAX_IMAGE_FILE_BYTES:
+            log.warning(
+                "Skipping %s: %d bytes exceeds the %d byte image size limit",
+                file_path, file_size, _MAX_IMAGE_FILE_BYTES,
+            )
+            return None
+        raw_bytes = Path(file_path).read_bytes()
         if len(raw_bytes) == 0:
             return None
 
@@ -154,7 +175,7 @@ def _read_image_safe(
         # Step 2: Camera RAW files (.CR2, .NEF, .ARW, .DNG, etc.)
         # These have their own decoding path and don't use EXIF orientation
         if ext_lower in _RAW_EXTENSIONS:
-            raw_img = _decode_raw_image(raw_bytes.tobytes())
+            raw_img = _decode_raw_image(raw_bytes)
             if raw_img is not None:
                 if max_decode_dim:
                     h, w = raw_img.shape[:2]
@@ -171,7 +192,7 @@ def _read_image_safe(
         # This is the PRIMARY path — exif_transpose() physically rotates the
         # pixel data so iPhone portraits are upright for face detection.
         try:
-            with Image.open(io.BytesIO(raw_bytes.tobytes())) as pil_img:
+            with Image.open(io.BytesIO(raw_bytes)) as pil_img:
                 if max_decode_dim and (pil_img.width > max_decode_dim or pil_img.height > max_decode_dim):
                     try:
                         pil_img.draft("RGB", (max_decode_dim, max_decode_dim))
@@ -189,13 +210,19 @@ def _read_image_safe(
                     pil_img = pil_img.convert("RGB")
                 rgb_array = np.array(pil_img)
                 return cv2.cvtColor(rgb_array, cv2.COLOR_RGB2BGR)
+        except Image.DecompressionBombError:
+            # Pillow judged this a decompression bomb (a small file that expands to an
+            # enormous pixel count). Do NOT fall back to cv2.imdecode, which would happily
+            # try to allocate it and exhaust RAM.
+            log.warning("Rejecting %s: image exceeds Pillow's decompression-bomb limit", file_path)
+            return None
         except Exception:
             log.warning("PIL image decode failed for %s", file_path, exc_info=True)
             pass
 
         # Step 4: Fallback — cv2.imdecode for edge cases PIL can't handle
         # NOTE: This path does NOT apply EXIF rotation, but it's a rare fallback
-        img = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR)
+        img = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is not None and max_decode_dim:
             h, w = img.shape[:2]
             if max(h, w) > max_decode_dim:
@@ -259,8 +286,10 @@ def generate_thumbnail(
 
     if scale < 1.0:
         # Image is bigger than 256px → shrink it
-        new_w = int(orig_w * scale)
-        new_h = int(orig_h * scale)
+        # Clamp to >= 1 px: an extreme panorama (e.g. 10000x20) would otherwise round a
+        # side down to 0 and make cv2.resize raise.
+        new_w = max(1, int(orig_w * scale))
+        new_h = max(1, int(orig_h * scale))
         # cv2.INTER_AREA is the best interpolation method for shrinking.
         # It averages pixels together (anti-aliasing), avoiding jagged edges.
         # Other methods (INTER_LINEAR, INTER_NEAREST) look worse when downscaling.

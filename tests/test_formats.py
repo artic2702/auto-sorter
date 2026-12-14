@@ -11,7 +11,6 @@ Format tests: HEIC/HEIF, Camera RAW, and extended format support.
 3. Thumbnail generation from loaded images
 """
 
-import io
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -20,7 +19,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
-from autosorter.core.scanner import is_image_file, IMAGE_EXTENSIONS
+from autosorter.core.scanner import is_image_file
 from autosorter.core.thumbnailer import (
     _read_image_safe,
     _decode_raw_image,
@@ -66,7 +65,7 @@ class TestImageReader:
 
     def test_read_unicode_path(self, tmp_path: Path):
         """Handles non-ASCII Unicode paths cleanly on Windows."""
-        img_path = tmp_path / "फोटो_अर्णव_🎉.jpg"
+        img_path = tmp_path / "फोटो_परिवार_🎉.jpg"
         dummy = np.zeros((80, 80, 3), dtype=np.uint8)
         _, encoded = cv2.imencode(".jpg", dummy)
         encoded.tofile(str(img_path))
@@ -139,3 +138,50 @@ class TestImageReader:
         assert orig_w == 800
         assert orig_h == 600
         assert Path(thumb_path).is_file()
+
+
+class TestImageSafetyLimits:
+    """Decompression-bomb handling, the file-size cap and extreme aspect ratios."""
+
+    def test_decompression_bomb_is_rejected_without_opencv_fallback(self, tmp_path: Path):
+        """A Pillow bomb error must yield None, never fall through to cv2.imdecode."""
+        img_path = tmp_path / "bomb.jpg"
+        cv2.imwrite(str(img_path), np.zeros((20, 20, 3), dtype=np.uint8))
+
+        with patch(
+            "autosorter.core.thumbnailer.Image.open",
+            side_effect=Image.DecompressionBombError("too many pixels"),
+        ), patch("autosorter.core.thumbnailer.cv2.imdecode") as imdecode:
+            assert _read_image_safe(str(img_path)) is None
+            imdecode.assert_not_called()
+
+    def test_oversized_file_is_skipped(self, tmp_path: Path, monkeypatch):
+        """Files above the size cap are not read into RAM."""
+        from autosorter.core import thumbnailer
+
+        img_path = tmp_path / "big.png"
+        cv2.imwrite(str(img_path), np.zeros((50, 50, 3), dtype=np.uint8))
+        assert _read_image_safe(str(img_path)) is not None  # fine under the real cap
+
+        monkeypatch.setattr(thumbnailer, "_MAX_IMAGE_FILE_BYTES", img_path.stat().st_size - 1)
+        assert _read_image_safe(str(img_path)) is None
+
+    def test_size_cap_leaves_room_for_large_raw_files(self):
+        """The cap must stay above the biggest supported RAW files (~200 MB for 100 MP)."""
+        from autosorter.core import thumbnailer
+
+        assert thumbnailer._MAX_IMAGE_FILE_BYTES >= 300 * 1024 * 1024
+
+    def test_extreme_panorama_thumbnail_is_clamped_to_one_pixel(self, tmp_path: Path):
+        """A 2000x4 strip scales to 256x0.5 -> must clamp to 256x1, not crash cv2.resize."""
+        img_path = tmp_path / "strip.png"
+        Image.new("RGB", (2000, 4), (10, 200, 30)).save(img_path)
+
+        res = generate_thumbnail(str(img_path), tmp_path / "thumbs", 7)
+
+        assert res is not None
+        thumb_path, orig_w, orig_h = res
+        assert (orig_w, orig_h) == (2000, 4)
+        thumb = _read_image_safe(thumb_path)
+        assert thumb is not None
+        assert thumb.shape[:2] == (1, 256)
