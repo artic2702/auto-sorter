@@ -8,7 +8,7 @@ into each participant's folder. Source files are NEVER modified or deleted.
 
 === EXPORT FOLDER STRUCTURE ===
     Export Target/
-    ├── Arnav/
+    ├── Alex/
     │   ├── IMG_2611.jpg
     │   ├── IMG_2612.jpg        ← group photo (also appears in Mom/)
     │   └── ...
@@ -38,6 +38,17 @@ from typing import Callable, Dict, List, Optional, Set
 
 from autosorter.core.db import Database
 
+# Windows refuses to create files/folders named after legacy DOS devices (with or without an
+# extension), e.g. a person called "CON" or "nul".
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+# Keep person folder names comfortably short so full export paths stay below Windows' MAX_PATH.
+_MAX_FOLDER_NAME_LEN = 120
+
 
 def _safe_folder_name(name: str) -> str:
     """
@@ -46,7 +57,8 @@ def _safe_folder_name(name: str) -> str:
     Windows forbids these characters in folder names:
         \\ / : * ? \" < > |
     We also strip leading/trailing whitespace and dots (Windows quirk:
-    folder names cannot end with a dot).
+    folder names cannot end with a dot), remove control characters, cap the length, and
+    prefix reserved device names (CON, NUL, COM1, ...) with an underscore.
 
     Args:
         name: The raw display name (e.g., "Person 1", "Mom ❤️").
@@ -54,17 +66,27 @@ def _safe_folder_name(name: str) -> str:
     Returns:
         A filesystem-safe folder name.
     """
+    # Control characters (\x00-\x1f) are illegal in Windows paths: drop them
+    safe = "".join(ch for ch in name if ord(ch) >= 32)
+
     # Replace forbidden characters with underscores
     forbidden = r'\/:*?"<>|'
-    safe = name
     for char in forbidden:
         safe = safe.replace(char, "_")
 
-    # Strip leading/trailing whitespace and dots
-    safe = safe.strip().strip(".")
+    # Strip leading/trailing whitespace and dots, cap the length, and strip again
+    # (truncating can expose a trailing space or dot)
+    safe = safe.strip().strip(".")[:_MAX_FOLDER_NAME_LEN].rstrip(" .")
 
     # Fall back to "Unknown" if the name is empty after sanitization
-    return safe if safe else "Unknown"
+    if not safe:
+        return "Unknown"
+
+    # Reserved device names are reserved even with an extension ("CON.txt"), so test the part
+    # before the first dot
+    if safe.split(".")[0].strip().upper() in _WINDOWS_RESERVED_NAMES:
+        safe = "_" + safe
+    return safe
 
 
 def _unique_dest_path(dest_folder: Path, filename: str) -> Path:

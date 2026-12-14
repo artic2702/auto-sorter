@@ -7,9 +7,6 @@ Tests cover:
   3. Export engine (folder structure, group duplication, source safety, collisions)
 """
 
-import shutil
-import tempfile
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -72,7 +69,7 @@ def tmp_db(tmp_path):
     centroid1 = FaceRecognizer.embedding_to_bytes(emb1)
     centroid2 = FaceRecognizer.embedding_to_bytes(emb2)
 
-    p1_id = db.insert_person("Arnav", centroid1)
+    p1_id = db.insert_person("Alex", centroid1)
     p2_id = db.insert_person("Mom", centroid2)
 
     # --- Insert faces ---
@@ -178,7 +175,7 @@ class TestImagesForPerson:
         """Should return all images containing a specific person's faces."""
         db, tmp_path, p1_id, p2_id = tmp_db
 
-        # Arnav (p1) appears in image 1 (group) and image 2 (solo)
+        # Alex (p1) appears in image 1 (group) and image 2 (solo)
         results = db.get_images_for_person(p1_id)
         assert len(results) == 2
 
@@ -272,7 +269,7 @@ class TestSafeFolderName:
     """Test filename sanitization for export folder names."""
 
     def test_normal_name(self):
-        assert _safe_folder_name("Arnav") == "Arnav"
+        assert _safe_folder_name("Alex") == "Alex"
 
     def test_name_with_spaces(self):
         assert _safe_folder_name("Person 1") == "Person 1"
@@ -286,6 +283,25 @@ class TestSafeFolderName:
 
     def test_empty_name(self):
         assert _safe_folder_name("") == "Unknown"
+
+    @pytest.mark.parametrize("name", ["CON", "nul", "Aux", "PRN", "COM1", "lpt9", "con.txt"])
+    def test_windows_reserved_device_names_are_prefixed(self, name):
+        result = _safe_folder_name(name)
+        assert result == "_" + name
+
+    def test_names_merely_containing_a_reserved_word_are_unchanged(self):
+        assert _safe_folder_name("Conrad") == "Conrad"
+        assert _safe_folder_name("COM10") == "COM10"  # only COM1-COM9 are reserved
+
+    def test_control_characters_are_removed(self):
+        assert _safe_folder_name("Al\x00ice\x1f\n") == "Alice"
+        assert _safe_folder_name("\x01\x02") == "Unknown"
+
+    def test_long_names_are_capped(self):
+        result = _safe_folder_name("A" * 200)
+        assert len(result) == 120
+        # Truncation must not leave a trailing space/dot (illegal on Windows)
+        assert not _safe_folder_name(("A" * 119) + " " + "B" * 50).endswith((" ", "."))
 
 
 class TestUniqueDestPath:
@@ -333,7 +349,7 @@ class TestExportEngine:
         )
 
         assert result["persons_exported"] == 2
-        assert (export_dir / "Arnav").is_dir()
+        assert (export_dir / "Alex").is_dir()
         assert (export_dir / "Mom").is_dir()
 
     def test_copies_group_photo_to_each_person(self, tmp_db, tmp_path):
@@ -352,8 +368,8 @@ class TestExportEngine:
             include_docs=False,
         )
 
-        # group_photo.jpg has both Arnav and Mom
-        assert (export_dir / "Arnav" / "group_photo.jpg").is_file()
+        # group_photo.jpg has both Alex and Mom
+        assert (export_dir / "Alex" / "group_photo.jpg").is_file()
         assert (export_dir / "Mom" / "group_photo.jpg").is_file()
 
     def test_never_modifies_source(self, tmp_db, tmp_path):
@@ -393,7 +409,7 @@ class TestExportEngine:
             include_unknown=False,
             include_docs=False,
         )
-        copied1 = result1["files_copied"]
+        _copied1 = result1["files_copied"]
 
         # Second export — should skip everything
         result2 = export_library(
@@ -415,10 +431,10 @@ class TestExportEngine:
         (db_path / "group_photo.jpg").write_bytes(b"fake_group")
         (db_path / "solo_photo.jpg").write_bytes(b"fake_solo")
 
-        # Pre-create a file in Arnav's folder to cause collision
-        arnav_folder = export_dir / "Arnav"
-        arnav_folder.mkdir(parents=True)
-        (arnav_folder / "group_photo.jpg").write_bytes(b"pre_existing_different_size")
+        # Pre-create a file in Alex's folder to cause collision
+        alex_folder = export_dir / "Alex"
+        alex_folder.mkdir(parents=True)
+        (alex_folder / "group_photo.jpg").write_bytes(b"pre_existing_different_size")
 
         export_library(
             db=db,
@@ -429,11 +445,11 @@ class TestExportEngine:
         )
 
         # Both the original and the _2 version should exist
-        assert (arnav_folder / "group_photo.jpg").is_file()
-        assert (arnav_folder / "group_photo_2.jpg").is_file()
+        assert (alex_folder / "group_photo.jpg").is_file()
+        assert (alex_folder / "group_photo_2.jpg").is_file()
 
     def test_export_only_selected_person(self, tmp_db, tmp_path):
-        """Export with person_ids=[p1_id] should only export Arnav and not Mom."""
+        """Export with person_ids=[p1_id] should only export Alex and not Mom."""
         db, db_path, p1_id, p2_id = tmp_db
         export_dir = tmp_path / "export_single_person"
 
@@ -443,17 +459,17 @@ class TestExportEngine:
         result = export_library(
             db=db,
             export_root=export_dir,
-            person_ids=[p1_id],  # Only Arnav
+            person_ids=[p1_id],  # Only Alex
             include_group=False,
             include_unknown=False,
             include_docs=False,
         )
 
         assert result["persons_exported"] == 1
-        # Arnav folder must exist
-        assert (export_dir / "Arnav").is_dir()
-        assert (export_dir / "Arnav" / "group_photo.jpg").is_file()
-        assert (export_dir / "Arnav" / "solo_photo.jpg").is_file()
+        # Alex folder must exist
+        assert (export_dir / "Alex").is_dir()
+        assert (export_dir / "Alex" / "group_photo.jpg").is_file()
+        assert (export_dir / "Alex" / "solo_photo.jpg").is_file()
         # Mom folder must NOT exist
         assert not (export_dir / "Mom").exists()
 
@@ -475,6 +491,6 @@ class TestExportEngine:
         )
 
         assert result["persons_exported"] == 2
-        assert (export_dir / "Arnav").is_dir()
+        assert (export_dir / "Alex").is_dir()
         assert (export_dir / "Mom").is_dir()
 
