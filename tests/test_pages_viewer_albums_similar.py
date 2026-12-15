@@ -1,5 +1,6 @@
 """Tests for PhotoViewer, AlbumsPanel, and SimilarPanel."""
 import os
+import sys
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -544,3 +545,84 @@ def test_albums_unassigned_recheck_and_multi_select_shift(tmp_path):
 
     win.close()
     app.processEvents()
+
+
+def _collect_unhandled(callable_):
+    """Run callable_ and return exceptions Qt routed to sys.excepthook (it swallows them)."""
+    errors = []
+    old_hook = sys.excepthook
+    sys.excepthook = lambda et, ev, tb: errors.append(ev)
+    try:
+        callable_()
+    finally:
+        sys.excepthook = old_hook
+    return errors
+
+
+def test_connect_theme_changed_ignores_destroyed_widgets():
+    from PySide6.QtCore import QEvent
+
+    from autosorter.app.theme import connect_theme_changed, get_theme_manager
+
+    app = QApplication.instance() or QApplication([])
+
+    class Probe(QLabel):
+        calls = 0
+
+        def _on_theme_changed(self, _tokens) -> None:
+            self.calls += 1
+
+    tm = get_theme_manager()
+    probe = Probe()
+    connect_theme_changed(probe, "_on_theme_changed")
+    tm.theme_changed.emit(tm.tokens)
+    assert probe.calls == 1
+
+    probe.deleteLater()
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
+
+    # The C++ widget is gone; a later theme change must neither raise nor call it.
+    errors = _collect_unhandled(lambda: tm.theme_changed.emit(tm.tokens))
+    assert errors == []
+    assert probe.calls == 1
+
+
+def test_theme_switch_after_browsing_and_closed_viewers_are_released(tmp_path):
+    from autosorter.app.theme import ThemeManager, get_theme_manager
+
+    app = QApplication.instance() or QApplication([])
+    photos_dir, data_dir, _img_paths, _fids = _seed_library(tmp_path)
+    tm = get_theme_manager()
+    orig_pref = tm.preference
+
+    win = MainWindow()
+    win.resize(1100, 760)
+    win.show()
+    try:
+        with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+            win._pick_photo_folder()
+        # Visit pages that build and discard many themed cards/tiles.
+        for key in ("people", "albums", "similar", "people", "albums", "home"):
+            win.navigate_to(key)
+            app.processEvents()
+
+        with Database(data_dir / "library.db") as db:
+            images = list(db.get_all_images_with_thumbs())
+        win._open_photo_viewer(images[0], images)
+        assert len(win._viewers) == 1
+        viewer = win._viewers[0]
+        viewer.close()
+        app.processEvents()
+        assert win._viewers == [], "closed viewers must not be retained"
+
+        def toggle() -> None:
+            for pref in (ThemeManager.PREF_DARK, ThemeManager.PREF_LIGHT, ThemeManager.PREF_DARK):
+                tm.set_preference(pref)
+                app.processEvents()
+
+        assert _collect_unhandled(toggle) == []
+    finally:
+        tm.set_preference(orig_pref)
+        win.close()
+        app.processEvents()

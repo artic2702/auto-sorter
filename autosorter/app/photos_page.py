@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from autosorter.app.icons import get_icon
 from autosorter.app.photo_grid import GRID_THUMB_SIZE, PhotoGridModel, PhotoGridView
@@ -41,6 +42,21 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# Export workers that did not stop within their shutdown timeout. Kept at module level so a
+# running QThread is never destroyed (or its last reference dropped) even if the page that
+# started it is gone. We never call QThread.terminate().
+_RETIRED_EXPORT_WORKERS: List[QThread] = []
+
+
+def _prune_retired_exports() -> None:
+    """Release retired export workers that have genuinely finished running."""
+    for w in list(_RETIRED_EXPORT_WORKERS):
+        if not isValid(w):
+            _RETIRED_EXPORT_WORKERS.remove(w)
+        elif not w.isRunning():
+            _RETIRED_EXPORT_WORKERS.remove(w)
+            w.deleteLater()
+
 
 class _CopyExportWorker(QThread):
     """Copies selected image files to a destination directory off the UI thread."""
@@ -51,11 +67,18 @@ class _CopyExportWorker(QThread):
         super().__init__()
         self._paths = paths
         self._dest_dir = dest_dir
+        self._cancel = False
+
+    def cancel(self) -> None:
+        """Stop after the file currently being copied."""
+        self._cancel = True
 
     def run(self) -> None:
         copied = 0
         self._dest_dir.mkdir(parents=True, exist_ok=True)
         for p in self._paths:
+            if self._cancel:
+                break
             src = Path(p)
             if not src.is_file():
                 continue
@@ -401,14 +424,41 @@ class _BaseGalleryPage(QWidget):
         if not folder:
             return
         paths = [r["path"] for r in sel if r["path"]]
+        _prune_retired_exports()
+        if self._export_worker is not None:
+            # A previous export is still finishing; never overwrite a running QThread.
+            if self._export_worker.isRunning():
+                _RETIRED_EXPORT_WORKERS.append(self._export_worker)
+            self._export_worker = None
         self._bar_export_btn.setEnabled(False)
         self._export_worker = _CopyExportWorker(paths, Path(folder))
         self._export_worker.done.connect(self._on_bulk_export_done)
         self._export_worker.start()
 
+    def stop_export(self, timeout_ms: int = 5000) -> bool:
+        """Cancel a running bulk export and wait for it. Never terminates the thread.
+
+        If it does not stop in time it is kept (retired) until it actually finishes.
+        """
+        worker = self._export_worker
+        if worker is None:
+            return True
+        worker.cancel()
+        stopped = (not worker.isRunning()) or worker.wait(timeout_ms)
+        self._export_worker = None
+        if stopped:
+            if isValid(worker):
+                worker.deleteLater()
+            return True
+        log.warning("Bulk export did not stop within %d ms; keeping it until it finishes", timeout_ms)
+        _RETIRED_EXPORT_WORKERS.append(worker)
+        return False
+
     def _on_bulk_export_done(self, copied: int, dest: str) -> None:
         self._bar_export_btn.setEnabled(True)
-        self._export_worker = None
+        # done is emitted from inside run(); keep the reference so the QThread object
+        # is not dropped while it is still returning. It is released lazily once idle
+        # (next export / stop_export).
         self._mw.show_toast(f"Exported {copied} photo{'s' if copied != 1 else ''} to {Path(dest).name}.")
 
     def resizeEvent(self, event) -> None:

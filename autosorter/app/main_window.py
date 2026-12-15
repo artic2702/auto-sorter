@@ -11,13 +11,16 @@ Calm native layout:
 
 from __future__ import annotations
 
+import gc
 import logging
+import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import QByteArray, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QPixmapCache
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -41,7 +44,7 @@ from autosorter.app.theme import (
     apply_windows_backdrop,
     get_theme_manager,
 )
-from autosorter.app.widgets import EmptyStateWidget, ToastBanner
+from autosorter.app.widgets import ToastBanner
 from autosorter.core.perf import SpeedMode
 from autosorter.logging_setup import setup_logging
 
@@ -49,6 +52,23 @@ if TYPE_CHECKING:
     from autosorter.core.pipeline_worker import PipelineWorker
 
 log = logging.getLogger(__name__)
+
+# Workers that did not stop within their shutdown timeout. A QThread must never be
+# destroyed (or have its last Python reference dropped) while it is still running, so
+# they are parked here -- at module level, so they outlive any one MainWindow -- until
+# they have really finished. We never call QThread.terminate().
+_RETIRED_WORKERS: List[QThread] = []
+
+
+def _prune_retired_workers() -> None:
+    """Release retired workers that have genuinely finished running."""
+    for w in list(_RETIRED_WORKERS):
+        if not isValid(w):
+            _RETIRED_WORKERS.remove(w)
+        elif not w.isRunning():
+            _RETIRED_WORKERS.remove(w)
+            w.deleteLater()
+
 
 _STAGE_TITLES = {
     1: "Scanning photos",
@@ -199,25 +219,6 @@ class _NavRow(QFrame):
         super().mouseReleaseEvent(event)
 
 
-class _LazyPlaceholderPage(QWidget):
-    """Quiet placeholder for pages not yet migrated in the current step."""
-
-    def __init__(
-        self,
-        message: str,
-        action_text: Optional[str] = None,
-        on_action: Optional[Callable[[], None]] = None,
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        empty = EmptyStateWidget(message, action_text)
-        if on_action is not None:
-            empty.action_triggered.connect(on_action)
-        layout.addWidget(empty, stretch=1)
-
-
 class MainWindow(QMainWindow):
     """Main Auto-Sorter shell: 200 px sidebar, search-only top bar, lazy pages."""
 
@@ -236,6 +237,14 @@ class MainWindow(QMainWindow):
         self._custom_data_folder: bool = False
         self._speed_mode: SpeedMode = self._load_speed_mode()
         self._pipeline_worker: Optional["PipelineWorker"] = None
+        self._pipeline_connections: List[tuple[Any, Callable[..., Any]]] = []
+        self._retired_workers = _RETIRED_WORKERS  # shared registry, see _stop_pipeline_and_wait
+        # Deferred shutdown: while any worker thread is still running the window refuses to
+        # close (see closeEvent) and a timer re-tries until they have all finished.
+        self._closing_pending: bool = False
+        self._close_poll_timer = QTimer(self)
+        self._close_poll_timer.setInterval(100)
+        self._close_poll_timer.timeout.connect(self._check_deferred_close)
         self._pipeline_running: bool = False
         self._current_stage_num: int = 0
         self._stage_start_time: float = 0.0
@@ -648,6 +657,7 @@ class MainWindow(QMainWindow):
         self.set_photo_folder(Path(folder))
 
     def set_photo_folder(self, folder: Path) -> None:
+        self._stop_pipeline_and_wait()
         self._photo_folder = folder
         if not self._custom_data_folder:
             self._data_folder = self._photo_folder / ".autosorter"
@@ -664,6 +674,7 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(self, "Select data storage folder")
         if not folder:
             return
+        self._stop_pipeline_and_wait()
         self._custom_data_folder = True
         self._data_folder = Path(folder)
         setup_logging(self._data_folder)
@@ -767,16 +778,32 @@ class MainWindow(QMainWindow):
             return
         from autosorter.core.pipeline_worker import PipelineWorker
 
+        # A previous worker may still be winding down (e.g. it emitted its result signal
+        # but is still closing its database). Never overwrite the only reference to a
+        # running QThread: park it in the retired registry instead.
+        self._disconnect_pipeline_worker()
+        if self._pipeline_worker is not None:
+            if self._pipeline_worker.isRunning():
+                _RETIRED_WORKERS.append(self._pipeline_worker)
+            elif isValid(self._pipeline_worker):
+                self._pipeline_worker.deleteLater()
+            self._pipeline_worker = None
+        _prune_retired_workers()
+        if any(isValid(w) and w.isRunning() for w in _RETIRED_WORKERS):
+            self.show_toast("The previous scan is still stopping. Please try again in a moment.")
+            return
+
+        # Collect stale Qt wrappers here, on the GUI thread, so the cyclic GC never has to
+        # finalise them from a detection worker thread.
+        gc.collect()
+
         setup_logging(self._data_folder)
         self._pipeline_worker = PipelineWorker(
             self._photo_folder,
             self._data_folder,
             speed_mode=self._speed_mode,
         )
-        self._pipeline_worker.stage_changed.connect(self._on_stage_changed)
-        self._pipeline_worker.progress.connect(self._on_pipeline_progress)
-        self._pipeline_worker.pipeline_finished.connect(self._on_pipeline_finished)
-        self._pipeline_worker.error.connect(self._on_pipeline_error)
+        self._connect_pipeline_worker(self._pipeline_worker)
 
         self._pipeline_running = True
         self._current_stage_num = 1
@@ -794,14 +821,109 @@ class MainWindow(QMainWindow):
 
         self._pipeline_worker.start(QThread.Priority.LowPriority)
 
+    def _connect_pipeline_worker(self, worker: Any) -> None:
+        """Wire a scan worker's signals with its identity bound into each callback."""
+        self._disconnect_pipeline_worker()
+        connections: List[tuple[Any, Callable[..., Any]]] = [
+            (
+                worker.stage_changed,
+                lambda name, num, total, w=worker: self._on_stage_changed(
+                    name, num, total, _worker=w
+                ),
+            ),
+            (
+                worker.progress,
+                lambda done, total, detail, w=worker: self._on_pipeline_progress(
+                    done, total, detail, _worker=w
+                ),
+            ),
+            (
+                worker.pipeline_finished,
+                lambda summary, w=worker: self._on_pipeline_finished(
+                    summary, _worker=w
+                ),
+            ),
+            (
+                worker.error,
+                lambda message, w=worker: self._on_pipeline_error(
+                    message, _worker=w
+                ),
+            ),
+        ]
+        for sig, cb in connections:
+            sig.connect(cb)
+        self._pipeline_connections = connections
+
+    def _disconnect_pipeline_worker(self) -> None:
+        """Detach tracked pipeline signal callbacks cleanly."""
+        for sig, cb in self._pipeline_connections:
+            try:
+                sig.disconnect(cb)
+            except (RuntimeError, TypeError):
+                pass
+        self._pipeline_connections = []
+
     def _cancel_pipeline(self) -> None:
         if self._pipeline_worker is not None:
             self._pipeline_worker.cancel()
         self._sidebar_scan_label.setText("Stopping...")
 
+    def _stop_pipeline_and_wait(self, timeout_ms: int = 5000) -> bool:
+        """Cancel a running scan and wait for its thread to exit.
+
+        Returns True if the worker has stopped. If it does not stop within ``timeout_ms``
+        it is NOT terminated and its reference is NOT dropped: it is parked in the retired
+        registry until it really finishes, and False is returned.
+        """
+        # Detach tracked connections first so a dying scan can no longer touch (new) library state.
+        self._disconnect_pipeline_worker()
+        worker = self._pipeline_worker
+        if worker is None:
+            self._pipeline_running = False
+            return True
+
+        self._pipeline_running = False
+        self._sidebar_scan_box.setVisible(False)
+        home = self._pages.get("home")
+        if home is not None and hasattr(home, "set_scanning_state"):
+            home.set_scanning_state(False)
+
+        worker.cancel()
+        stopped = (not worker.isRunning()) or worker.wait(timeout_ms)
+        self._pipeline_worker = None
+        if stopped:
+            if isValid(worker):
+                worker.deleteLater()
+            return True
+
+        log.warning("Scan worker did not stop within %d ms; keeping it until it finishes", timeout_ms)
+        _RETIRED_WORKERS.append(worker)
+        return False
+
+    def _is_stale_pipeline_signal(self, worker: Any = None) -> bool:
+        """True when the signal came from a worker that is no longer the active scan.
+
+        Signals a scan worker queued before it was stopped (folder switch, close) can still
+        be delivered after disconnect(); Qt's sender() is None once disconnected, so the
+        worker identity bound by _connect_pipeline_worker is checked first.
+        """
+        if not isValid(self):
+            return True
+        if worker is not None:
+            return worker is not self._pipeline_worker
+        sender = self.sender()
+        return sender is not None and sender is not self._pipeline_worker
+
     def _on_stage_changed(
-        self, _stage_name: str, stage_num: int, _total_stages: int
+        self,
+        _stage_name: str,
+        stage_num: int,
+        _total_stages: int,
+        *,
+        _worker: Any = None,
     ) -> None:
+        if self._is_stale_pipeline_signal(_worker):
+            return
         self._current_stage_num = stage_num
         self._stage_start_time = time.monotonic()
         short = _STAGE_SHORT.get(stage_num, "Processing")
@@ -815,7 +937,11 @@ class MainWindow(QMainWindow):
         if home is not None and hasattr(home, "update_scan_progress"):
             home.update_scan_progress(stage_num, title, 0, 0, "")
 
-    def _on_pipeline_progress(self, done: int, total: int, _detail: str) -> None:
+    def _on_pipeline_progress(
+        self, done: int, total: int, _detail: str, *, _worker: Any = None
+    ) -> None:
+        if self._is_stale_pipeline_signal(_worker):
+            return
         short = _STAGE_SHORT.get(self._current_stage_num, "Processing")
         title = _STAGE_TITLES.get(self._current_stage_num, "Processing")
         eta_text = self._format_eta(done, total)
@@ -891,9 +1017,21 @@ class MainWindow(QMainWindow):
         mins, rem = divmod(secs, 60)
         return f"about {mins} m {rem} s left"
 
-    def _on_pipeline_finished(self, summary: dict) -> None:
+    def _wait_for_pipeline_thread(self, timeout_ms: int = 500) -> None:
+        """Let run() finish its `finally: db.close()` before the UI reopens library.db.
+
+        The result signal is emitted from inside run(); the worker reference is kept (it is
+        released when the thread is idle, by _start_pipeline/_stop_pipeline_and_wait).
+        """
+        worker = self._pipeline_worker
+        if worker is not None and worker.isRunning():
+            worker.wait(timeout_ms)
+
+    def _on_pipeline_finished(self, summary: dict, *, _worker: Any = None) -> None:
+        if self._is_stale_pipeline_signal(_worker):
+            return
         self._pipeline_running = False
-        self._pipeline_worker = None
+        self._wait_for_pipeline_thread()
         self._sidebar_scan_box.setVisible(False)
 
         home = self._pages.get("home")
@@ -914,9 +1052,11 @@ class MainWindow(QMainWindow):
             else:
                 self.show_toast("Library is up to date.")
 
-    def _on_pipeline_error(self, message: str) -> None:
+    def _on_pipeline_error(self, message: str, *, _worker: Any = None) -> None:
+        if self._is_stale_pipeline_signal(_worker):
+            return
         self._pipeline_running = False
-        self._pipeline_worker = None
+        self._wait_for_pipeline_thread()
         self._sidebar_scan_box.setVisible(False)
 
         home = self._pages.get("home")
@@ -954,8 +1094,16 @@ class MainWindow(QMainWindow):
             on_person_clicked=self._jump_to_person,
         )
         viewer.changed.connect(self._refresh_current_page)
+        viewer.closed.connect(lambda v=viewer: self._on_viewer_closed(v))
         viewer.show()
         self._viewers.append(viewer)
+
+    def _on_viewer_closed(self, viewer: Any) -> None:
+        """Forget a closed PhotoViewer so closed windows don't pile up in self._viewers."""
+        if viewer in self._viewers:
+            self._viewers.remove(viewer)
+        if isValid(viewer):
+            viewer.deleteLater()
 
     def show_toast(
         self,
@@ -992,8 +1140,49 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_toast") and self._toast.isVisible():
             self._toast.reposition()
 
+    def _has_running_workers(self) -> bool:
+        """True if any background thread (scan, bulk copy, export, retired) is still running."""
+        _prune_retired_workers()
+        candidates: list = [self._pipeline_worker, *_RETIRED_WORKERS]
+        # Only look at modules that were actually imported (pages are created lazily).
+        export_mod = sys.modules.get("autosorter.app.export_page")
+        if export_mod is not None:
+            export_mod._prune_retired_workers()
+            candidates.extend(export_mod._RETIRED_EXPORT_WORKERS)
+        photos_mod = sys.modules.get("autosorter.app.photos_page")
+        if photos_mod is not None:
+            photos_mod._prune_retired_exports()
+            candidates.extend(photos_mod._RETIRED_EXPORT_WORKERS)
+        exp = self._pages.get("export")
+        if exp is not None:
+            candidates.append(getattr(exp, "_worker", None))
+        for key in ("photos", "favorites"):
+            page = self._pages.get(key)
+            if page is not None:
+                candidates.append(getattr(page, "_export_worker", None))
+        return any(w is not None and isValid(w) and w.isRunning() for w in candidates)
+
+    def _check_deferred_close(self) -> None:
+        """Timer slot: finish a postponed close once every worker thread has ended."""
+        if not self._has_running_workers():
+            self._close_poll_timer.stop()
+            self._closing_pending = False
+            self.close()
+
     def closeEvent(self, event) -> None:
         self._settings.setValue("ui/geometry", self.saveGeometry())
+        if self._closing_pending:
+            if self._has_running_workers():
+                event.ignore()  # still waiting; a repeated Close click must not block again
+                return
+            self._close_poll_timer.stop()
+            self._closing_pending = False
+        # Ask every background worker to stop, without ever terminating a thread.
+        self._stop_pipeline_and_wait()
+        for key in ("photos", "favorites"):
+            page = self._pages.get(key)
+            if page is not None and hasattr(page, "stop_export"):
+                page.stop_export()
         exp = self._pages.get("export")
         if exp is not None and hasattr(exp, "_cancel_export"):
             try:
@@ -1001,6 +1190,17 @@ class MainWindow(QMainWindow):
                 exp._cleanup_worker()
             except Exception:
                 pass
+        if self._has_running_workers():
+            # A worker is still busy (e.g. copying one large file). Letting the event loop
+            # exit now would destroy a running QThread at interpreter shutdown (a fatal Qt
+            # abort), and we never terminate threads. So keep the window open, poll, and
+            # close automatically as soon as every worker has really finished.
+            self._closing_pending = True
+            self.show_toast("Finishing the current file before closing...", duration_ms=8000)
+            self._close_poll_timer.start()
+            event.ignore()
+            return
+        self._close_poll_timer.stop()
         for viewer in list(self._viewers):
             try:
                 viewer.close()

@@ -9,7 +9,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QThread, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from autosorter.app.widgets import ElidedLabel, EmptyStateWidget, PageHeader, person_label_map
 
@@ -35,6 +36,21 @@ if TYPE_CHECKING:
     from autosorter.core.export_worker import ExportWorker
 
 log = logging.getLogger(__name__)
+
+# Export workers that did not stop within their timeout. A QThread must never be destroyed
+# (or have its last Python reference dropped) while it is still running, so they are parked
+# here at module level until they really finish. We never call QThread.terminate().
+_RETIRED_EXPORT_WORKERS: List[QThread] = []
+
+
+def _prune_retired_workers() -> None:
+    """Release retired export workers that have genuinely finished running."""
+    for w in list(_RETIRED_EXPORT_WORKERS):
+        if not isValid(w):
+            _RETIRED_EXPORT_WORKERS.remove(w)
+        elif not w.isRunning():
+            _RETIRED_EXPORT_WORKERS.remove(w)
+            w.deleteLater()
 
 
 def _divider() -> QFrame:
@@ -383,6 +399,22 @@ class ExportPage(QWidget):
         folder = QFileDialog.getExistingDirectory(self, "Choose export destination")
         if not folder:
             return
+        # Exporting into the photo folder would put copies where the next scan finds them,
+        # duplicating the library. Refuse that destination (equal to, or inside, the library).
+        photo_folder = self._mw.photo_folder
+        if photo_folder is not None:
+            try:
+                inside_library = Path(folder).resolve().is_relative_to(photo_folder.resolve())
+            except OSError:
+                inside_library = False
+            if inside_library:
+                self._mw.show_toast(
+                    "Choose a destination outside your photo folder so exported copies "
+                    "aren't scanned again.",
+                    kind="error",
+                    duration_ms=6000,
+                )
+                return
         self._completed_once = False
         self._dest_folder = Path(folder)
         self._dest_lbl.setText(folder)
@@ -430,6 +462,19 @@ class ExportPage(QWidget):
         if self._running or self._dest_folder is None or self._mw.data_folder is None:
             return
         from autosorter.core.export_worker import ExportWorker
+
+        # Never overwrite the only reference to a running QThread: park it instead, and
+        # refuse to start while a previous export is still stopping.
+        _prune_retired_workers()
+        if self._worker is not None:
+            if self._worker.isRunning():
+                _RETIRED_EXPORT_WORKERS.append(self._worker)
+            elif isValid(self._worker):
+                self._worker.deleteLater()
+            self._worker = None
+        if any(isValid(w) and w.isRunning() for w in _RETIRED_EXPORT_WORKERS):
+            self._mw.show_toast("The previous export is still stopping. Please try again in a moment.")
+            return
 
         self._running = True
         self._progress.setRange(0, 0)
@@ -516,11 +561,31 @@ class ExportPage(QWidget):
         self._summary_lbl.setText(friendly)
         self._mw.show_toast(friendly, kind="error", duration_ms=6000)
 
-    def _cleanup_worker(self) -> None:
-        if self._worker is not None:
+    def _cleanup_worker(self, timeout_ms: int = 2000) -> bool:
+        """Wait for the export thread and release it; returns True if it has stopped.
+
+        If it is still running after ``timeout_ms`` (e.g. a large file copy in progress -- the
+        worker only checks for cancellation between files) it is NOT terminated and its
+        reference is NOT dropped: it is parked in the retired registry until it finishes.
+        """
+        worker = self._worker
+        if worker is None:
+            return True
+        for sig, slot in (
+            (worker.progress, self._on_progress),
+            (worker.finished, self._on_finished),
+            (worker.error, self._on_error),
+        ):
             try:
-                self._worker.wait(2000)
-            except Exception:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
                 pass
-            self._worker.deleteLater()
-            self._worker = None
+        stopped = (not worker.isRunning()) or worker.wait(timeout_ms)
+        self._worker = None
+        if stopped:
+            if isValid(worker):
+                worker.deleteLater()
+            return True
+        log.warning("Export worker did not stop within %d ms; keeping it until it finishes", timeout_ms)
+        _RETIRED_EXPORT_WORKERS.append(worker)
+        return False

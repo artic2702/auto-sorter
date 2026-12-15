@@ -1,13 +1,16 @@
 """Tests for ExportPage, SettingsPage, and shared PageHeader consistency."""
 import os
+import threading
 import time
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PIL import Image
+from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QApplication
 
+from autosorter.app import export_page
 from autosorter.app.export_page import _friendly_export_error
 from autosorter.app.main_window import MainWindow
 from autosorter.app.theme import ThemeManager, get_theme_manager
@@ -116,7 +119,7 @@ def test_export_three_steps_progress_and_toast(tmp_path):
     app.processEvents()
 
 
-def test_settings_theme_speed_folders_and_restore_hidden_person(tmp_path):
+def test_settings_theme_speed_folders_and_restore_hidden_person(tmp_path, request):
     app = QApplication.instance() or QApplication([])
     photos_dir, _data_dir, pid1, _pid2 = _seed_library(tmp_path)
     tm = get_theme_manager()
@@ -124,6 +127,13 @@ def test_settings_theme_speed_folders_and_restore_hidden_person(tmp_path):
 
     win = MainWindow()
     orig_speed = win.speed_mode
+
+    def _restore_preferences() -> None:
+        # Runs even if an assertion below fails, so preferences are never left dirty.
+        win.set_speed_mode(orig_speed)
+        tm.set_preference(orig_pref)
+
+    request.addfinalizer(_restore_preferences)
     win.resize(1100, 760)
     win.show()
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
@@ -178,8 +188,205 @@ def test_settings_theme_speed_folders_and_restore_hidden_person(tmp_path):
         page = win._pages[key]
         assert page.findChildren(PageHeader), f"{key} missing PageHeader"
 
-    # Restore original preferences so pytest never dirties user QSettings
-    win.set_speed_mode(orig_speed)
-    tm.set_preference(orig_pref)
+    _restore_preferences()
     win.close()
     app.processEvents()
+
+
+def test_export_destination_inside_photo_folder_is_rejected(tmp_path):
+    """Exporting into the library would be re-scanned as duplicates, so it is refused."""
+    app = QApplication.instance() or QApplication([])
+    photos_dir, _data_dir, _pid1, _pid2 = _seed_library(tmp_path)
+    outside = tmp_path / "Exported"
+    outside.mkdir()
+    inside = photos_dir / "exports_here"
+    inside.mkdir()
+
+    win = MainWindow()
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    win.navigate_to("export")
+    app.processEvents()
+    exp = win._pages["export"]
+
+    with patch.object(win, "show_toast") as toast:
+        for rejected in (photos_dir, inside):
+            with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(rejected)):
+                exp._pick_dest()
+            assert exp._dest_folder is None, f"{rejected} must be refused"
+        assert toast.call_count == 2
+        assert toast.call_args.kwargs.get("kind") == "error"
+
+        # A destination outside the photo folder is accepted without a warning.
+        toast.reset_mock()
+        with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(outside)):
+            exp._pick_dest()
+        assert exp._dest_folder == outside
+        toast.assert_not_called()
+
+    win.close()
+    app.processEvents()
+
+
+class _StubExportWorker(QThread):
+    """Same public surface as ExportWorker (incl. a dict-carrying `finished` signal).
+
+    Ignores cancel(): it models a large file copy that outlasts the cleanup timeout, because
+    the real worker only checks for cancellation between files.
+    """
+
+    progress = Signal(int, int, str)
+    finished = Signal(dict)
+    error = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled = threading.Event()
+        self.release = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+
+    def run(self) -> None:
+        self.release.wait(10)
+        self.finished.emit({"files_copied": 0, "cancelled": True})
+
+
+def test_slow_export_worker_is_retained_not_terminated_on_timeout(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    photos_dir, _data_dir, _pid1, _pid2 = _seed_library(tmp_path)
+    win = MainWindow()
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    win.navigate_to("export")
+    app.processEvents()
+    exp = win._pages["export"]
+    exp._dest_folder = tmp_path / "Out"
+
+    stub = _StubExportWorker()
+    stub.progress.connect(exp._on_progress)
+    stub.finished.connect(exp._on_finished)
+    stub.error.connect(exp._on_error)
+    exp._worker = stub
+    exp._running = True
+    stub.start()
+    assert stub.isRunning()
+    try:
+        exp._cancel_export()
+        stopped = exp._cleanup_worker(timeout_ms=50)
+
+        assert stub.cancelled.is_set()
+        assert stopped is False
+        assert stub.isRunning(), "worker must not be terminated"
+        assert stub in export_page._RETIRED_EXPORT_WORKERS, "running worker must stay referenced"
+        assert exp._worker is None
+
+        # A new export is refused while the old one is still stopping.
+        exp._running = False
+        with patch.object(win, "show_toast") as toast:
+            exp._start_export()
+            toast.assert_called_once()
+        assert exp._worker is None
+
+        stub.release.set()
+        assert stub.wait(5000)
+        export_page._prune_retired_workers()
+        assert stub not in export_page._RETIRED_EXPORT_WORKERS
+    finally:
+        stub.release.set()
+        stub.wait(5000)
+        export_page._prune_retired_workers()
+        win.close()
+        app.processEvents()
+
+
+def test_finished_export_worker_is_released_normally(tmp_path):
+    """The normal path (worker already done) still releases the worker immediately."""
+    app = QApplication.instance() or QApplication([])
+    photos_dir, _data_dir, _pid1, _pid2 = _seed_library(tmp_path)
+    win = MainWindow()
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    win.navigate_to("export")
+    app.processEvents()
+    exp = win._pages["export"]
+
+    stub = _StubExportWorker()
+    stub.release.set()  # finishes immediately
+    stub.progress.connect(exp._on_progress)
+    stub.finished.connect(exp._on_finished)
+    stub.error.connect(exp._on_error)
+    exp._worker = stub
+    stub.start()
+    assert stub.wait(5000)
+
+    assert exp._cleanup_worker(timeout_ms=50) is True
+    assert exp._worker is None
+    assert stub not in export_page._RETIRED_EXPORT_WORKERS
+    win.close()
+    app.processEvents()
+
+
+def test_window_close_defers_exit_until_slow_export_finishes(tmp_path):
+    """Closing mid-export must not let the app exit (and destroy a running QThread).
+
+    The window stays open, never terminates the worker, and closes by itself once the
+    worker has genuinely finished.
+    """
+    app = QApplication.instance() or QApplication([])
+    photos_dir, _data_dir, _pid1, _pid2 = _seed_library(tmp_path)
+    win = MainWindow()
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    win.navigate_to("export")
+    app.processEvents()
+    exp = win._pages["export"]
+
+    stub = _StubExportWorker()
+    stub.progress.connect(exp._on_progress)
+    stub.finished.connect(exp._on_finished)
+    stub.error.connect(exp._on_error)
+    exp._worker = stub
+    exp._running = True
+    stub.start()
+
+    # Use a short cleanup timeout so the real closeEvent path runs quickly.
+    real_cleanup = exp._cleanup_worker
+    exp._cleanup_worker = lambda: real_cleanup(timeout_ms=50)
+    try:
+        win.close()
+        app.processEvents()
+
+        assert win.isVisible() is True, "close must be deferred while a worker is running"
+        assert win._closing_pending is True
+        assert stub.cancelled.is_set()
+        assert stub.isRunning(), "worker must never be terminated"
+        assert stub in export_page._RETIRED_EXPORT_WORKERS
+        assert win._has_running_workers() is True
+
+        win.close()  # a second Close click while waiting is ignored, not blocking/crashing
+        app.processEvents()
+        assert win.isVisible() is True and stub.isRunning()
+
+        stub.release.set()
+        assert stub.wait(5000)
+        deadline = time.monotonic() + 3.0
+        while win.isVisible() and time.monotonic() < deadline:
+            app.processEvents()  # lets the 100 ms close-poll timer fire
+            time.sleep(0.02)
+
+        assert win.isVisible() is False, "window should close itself once the worker finished"
+        assert win._closing_pending is False
+        assert win._has_running_workers() is False
+        assert stub not in export_page._RETIRED_EXPORT_WORKERS
+    finally:
+        stub.release.set()
+        stub.wait(5000)
+        export_page._prune_retired_workers()
+        win._close_poll_timer.stop()
+        win.close()
+        app.processEvents()
