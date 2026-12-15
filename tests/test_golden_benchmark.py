@@ -1,166 +1,221 @@
 """
-Golden Regression Benchmark Test Suite.
+Golden regression benchmark for the Sparse Constrained Graph Identity Clustering engine.
 
-Tests the Sparse Constrained Graph Identity Clustering engine against known
-hard real-world cases from the arnav_birthday library (797 faces):
-1. Accuracy: discovers 10-20 clean core people albums.
-2. Hard-case separation: Silver-glasses guy (Face 357) != Pink-glasses guy (Face 135).
-3. Absolute Co-Occurrence Firewall: strictly 0 group-photo violations.
-4. Performance: clustering converges in < 200 ms.
-5. Order Independence: different face input orders yield equivalent mathematical partitions.
-6. User Decision Lock: manual face assignments and user-named persons are preserved.
+The library is generated here, from a fixed random seed, inside pytest's ``tmp_path``. Nothing
+outside the temporary directory is read, written or required, so these tests run everywhere
+(including CI) and can never touch a real photo library.
+
+Synthetic library
+-----------------
+* 12 identities, each a random unit vector in 128-d (random pairs are nearly orthogonal).
+* Two deliberately confusable identities, ``LOOKALIKE_A`` and ``LOOKALIKE_B`` (cosine 0.35).
+* Each face is its identity vector plus small noise (intra-identity cosine ~0.9).
+* ~30 solo photos per identity plus group photos; the first group photos contain *both*
+  look-alikes together, so the co-occurrence firewall is exercised.
+
+Properties checked
+------------------
+1. Accuracy: roughly one person per identity, zero co-occurrence violations, pure clusters.
+2. Hard-case separation: the look-alikes never end up in the same person.
+3. Order independence: shuffling the input order yields an equivalent partition.
+4. User decision lock: a user-named person and a user-assigned face are never altered.
 """
 
-from pathlib import Path
 import time
+from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
 from autosorter.core.db import Database
-from autosorter.core.face_embed import FaceRecognizer
 from autosorter.core.graph_cluster import (
     GraphClusterConfig,
-    find_adaptive_knn,
     build_two_tier_graph,
     constrained_chinese_whispers,
+    find_adaptive_knn,
     run_graph_clustering,
 )
 
+N_IDENTITIES = 12
+LOOKALIKE_A, LOOKALIKE_B = 0, 1
+FACES_PER_IDENTITY = 30  # solo photos per identity
+NOISE_SIGMA = 0.03  # per-dimension noise -> intra-identity cosine ~0.9
+LOOKALIKE_COSINE = 0.35
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    return v / np.linalg.norm(v)
+
+
+def _identity_vectors(rng: np.random.Generator) -> list:
+    vectors = [_unit(rng.normal(size=128)) for _ in range(N_IDENTITIES)]
+    # Make identity 1 a look-alike of identity 0 at a fixed cosine.
+    a = vectors[LOOKALIKE_A]
+    ortho = rng.normal(size=128)
+    ortho -= (ortho @ a) * a
+    ortho = _unit(ortho)
+    vectors[LOOKALIKE_B] = LOOKALIKE_COSINE * a + np.sqrt(1 - LOOKALIKE_COSINE**2) * ortho
+    return vectors
+
 
 @pytest.fixture
-def birthday_db_path():
-    p = Path(r"D:\video editing\arnav_birthday\.autosorter\library.db")
-    if not p.is_file():
-        pytest.skip("arnav_birthday test library not present on this machine.")
-    return p
+def golden(tmp_path: Path):
+    rng = np.random.default_rng(42)
+    base = _identity_vectors(rng)
+
+    db = Database(tmp_path / "golden.db")
+    face_ids, image_ids, embeddings = [], [], []
+    truth = {}  # face_id -> identity index
+
+    def add_face(identity: int, image_id: int) -> None:
+        emb = _unit(base[identity] + rng.normal(0, NOISE_SIGMA, 128)).astype(np.float32)
+        fid = db.insert_face(image_id, 0, 0, 60, 60, 0.99, quality=float(rng.uniform(0.6, 0.95)))
+        db.update_embedding(fid, emb.tobytes())
+        face_ids.append(fid)
+        image_ids.append(image_id)
+        embeddings.append(emb)
+        truth[fid] = identity
+
+    n_photo = 0
+
+    def new_photo() -> int:
+        nonlocal n_photo
+        n_photo += 1
+        return db.upsert_image(f"/synthetic/img_{n_photo:04d}.jpg", 1, 1.0, status="processed")
+
+    with db.transaction():
+        for identity in range(N_IDENTITIES):
+            for _ in range(FACES_PER_IDENTITY):
+                add_face(identity, new_photo())
+        # Group photos: the first 8 contain both look-alikes plus one other person.
+        for g in range(20):
+            img = new_photo()
+            if g < 8:
+                members = [LOOKALIKE_A, LOOKALIKE_B, 2 + (g % (N_IDENTITIES - 2))]
+            else:
+                members = list(rng.choice(np.arange(2, N_IDENTITIES), size=2, replace=False))
+            for identity in members:
+                add_face(int(identity), img)
+
+    data = SimpleNamespace(
+        db=db,
+        truth=truth,
+        face_ids=np.array(face_ids, dtype=np.int32),
+        image_ids=np.array(image_ids, dtype=np.int32),
+        embeddings=np.stack(embeddings),
+    )
+    yield data
+    db.close()
 
 
-def test_golden_benchmark_accuracy_and_separation(birthday_db_path):
-    """Verify that graph clustering produces clean core people and separates look-alikes."""
-    db = Database(birthday_db_path)
-    config = GraphClusterConfig()
+def _people_with_identities(data) -> dict:
+    """person_id -> list of true identities of the faces now assigned to that person."""
+    out = {}
+    for person in data.db.get_all_persons():
+        faces = data.db.get_faces_for_person(person["id"])
+        out[person["id"]] = [data.truth[f["id"]] for f in faces]
+    return out
 
+
+def test_library_is_synthetic_and_in_the_expected_size_range(golden):
+    assert 360 <= len(golden.face_ids) <= 460
+
+
+def test_golden_benchmark_accuracy_and_purity(golden):
+    """Clean core people, no firewall violations, pure clusters, bounded run time."""
     t0 = time.perf_counter()
-    report = run_graph_clustering(db, config=config, dry_run=True)
+    report = run_graph_clustering(golden.db, config=GraphClusterConfig(), dry_run=True)
     duration_ms = (time.perf_counter() - t0) * 1000
 
-    db.close()
-
     assert report.passed, f"Validation failed: {report.error_message}"
-    assert report.co_occurrence_violations == 0, f"Found {report.co_occurrence_violations} violations!"
-    assert 10 <= report.core_people_count <= 25, f"Core people count {report.core_people_count} outside 10-25!"
-    assert duration_ms < 500, f"Clustering took {duration_ms:.1f}ms, target is < 500ms"
+    assert report.co_occurrence_violations == 0
+    assert N_IDENTITIES - 2 <= report.core_people_count <= N_IDENTITIES + 2
+    # Generous bound: catches pathological slowdowns without being flaky on a loaded CI box.
+    assert duration_ms < 5000, f"Clustering took {duration_ms:.0f} ms"
+
+    # Dry run must not modify the database.
+    assert golden.db.count_persons() == 0
+
+    run_graph_clustering(golden.db, config=GraphClusterConfig(), dry_run=False)
+    people = _people_with_identities(golden)
+    assigned = sum(len(v) for v in people.values())
+    pure = sum(max(v.count(i) for i in set(v)) for v in people.values() if v)
+    assert assigned >= 0.9 * len(golden.face_ids)
+    assert pure / assigned >= 0.95, "clusters mix different identities"
 
 
-def test_silver_vs_pink_glasses_separation(birthday_db_path):
-    """Verify that Face 357 (Silver glasses) and Face 135 (Pink glasses) are NEVER in the same cluster."""
-    db = Database(birthday_db_path)
-    config = GraphClusterConfig()
+def test_lookalike_identities_stay_separated(golden):
+    """The two confusable identities must never share a person (hard-case separation)."""
+    report = run_graph_clustering(golden.db, config=GraphClusterConfig(), dry_run=False)
+    assert report.co_occurrence_violations == 0
 
-    report = run_graph_clustering(db, config=config, dry_run=False)
+    people = _people_with_identities(golden)
+    for person_id, identities in people.items():
+        assert not (
+            LOOKALIKE_A in identities and LOOKALIKE_B in identities
+        ), f"REGRESSION: look-alikes merged into person {person_id}"
 
-    f_silver = db.get_face_by_id(357)
-    f_pink = db.get_face_by_id(135)
-    db.close()
+    def majority_person(identity: int) -> int:
+        counts = {pid: ids.count(identity) for pid, ids in people.items()}
+        return max(counts, key=counts.get)
 
-    assert f_silver is not None and f_pink is not None
-    assert f_silver["person_id"] is not None and f_pink["person_id"] is not None
-    assert f_silver["person_id"] != f_pink["person_id"], (
-        f"REGRESSION: Face 357 and Face 135 merged into person {f_silver['person_id']}!"
-    )
+    assert majority_person(LOOKALIKE_A) != majority_person(LOOKALIKE_B)
+
+    # No person may hold two faces from one photo.
+    dup = golden.db._conn.execute(
+        "SELECT 1 FROM faces WHERE person_id IS NOT NULL "
+        "GROUP BY person_id, image_id HAVING COUNT(*) > 1"
+    ).fetchall()
+    assert dup == []
 
 
-def test_order_independence(birthday_db_path):
-    """
-    Verify that clustering order does not destabilize the resulting face partition.
-    Compares the mathematical partition (set of frozensets), not numeric cluster IDs.
-    """
-    db = Database(birthday_db_path)
-    rows = db._conn.execute("""
-        SELECT id, image_id, embedding, quality, det_score
-        FROM faces
-        WHERE embedding IS NOT NULL AND det_score > 0
-        ORDER BY id ASC
-    """).fetchall()
-    db.close()
-
-    face_ids = np.array([r["id"] for r in rows], dtype=np.int32)
-    image_ids = np.array([r["image_id"] for r in rows], dtype=np.int32)
-    embeddings = np.stack([FaceRecognizer.bytes_to_embedding(r["embedding"]) for r in rows])
-
+def test_order_independence(golden):
+    """Reversing the input order must give an equivalent partition (compared pairwise)."""
     config = GraphClusterConfig(random_seed=42)
 
-    def run_partition(order_indices):
-        ord_embs = embeddings[order_indices]
-        ord_imgs = image_ids[order_indices]
-        ord_fids = face_ids[order_indices]
-
-        knn_idx, knn_sim = find_adaptive_knn(ord_embs, ord_imgs, config)
+    def partition(order: np.ndarray) -> dict:
+        embs = golden.embeddings[order]
+        imgs = golden.image_ids[order]
+        fids = golden.face_ids[order]
+        knn_idx, knn_sim = find_adaptive_knn(embs, imgs, config)
         strong_adj, _ = build_two_tier_graph(knn_idx, knn_sim, config)
-        labels = constrained_chinese_whispers(len(order_indices), strong_adj, config)
+        labels = constrained_chinese_whispers(len(order), strong_adj, config)
+        return {int(fids[i]): labels[i] for i in range(len(order))}
 
-        label_map = {int(ord_fids[i]): labels[i] for i in range(len(order_indices))}
-        return label_map
+    original = np.arange(len(golden.face_ids))
+    first = partition(original)
+    second = partition(original[::-1])
 
-    # Run 1: original order
-    order_orig = np.arange(len(face_ids))
-    label_map_orig = run_partition(order_orig)
-
-    # Run 2: reversed order
-    order_rev = order_orig[::-1]
-    label_map_rev = run_partition(order_rev)
-
-    # Pairwise co-clustering agreement across orders
-    fids = list(label_map_orig.keys())
-    same_orig = set()
-    same_rev = set()
+    fids = list(first)
+    same_first, same_second = set(), set()
     for i in range(len(fids)):
         for j in range(i + 1, len(fids)):
-            f1, f2 = fids[i], fids[j]
-            if label_map_orig[f1] == label_map_orig[f2]:
-                same_orig.add((f1, f2))
-            if label_map_rev[f1] == label_map_rev[f2]:
-                same_rev.add((f1, f2))
+            a, b = fids[i], fids[j]
+            if first[a] == first[b]:
+                same_first.add((a, b))
+            if second[a] == second[b]:
+                same_second.add((a, b))
 
-    jaccard = len(same_orig & same_rev) / len(same_orig | same_rev)
-    assert jaccard >= 0.80, f"Order stability Jaccard {jaccard:.2f} is below 0.80!"
+    jaccard = len(same_first & same_second) / len(same_first | same_second)
+    assert jaccard >= 0.80, f"Order stability Jaccard {jaccard:.2f} is below 0.80"
 
 
-def test_manual_assignments_preserved(birthday_db_path, tmp_path):
-    """Verify that user-named persons and manually assigned faces are NEVER altered."""
-    import shutil
-    # Copy DB to temporary path so we can mutate safely
-    test_db_file = tmp_path / "test_manual.db"
-    shutil.copy(birthday_db_path, test_db_file)
+def test_manual_assignments_preserved(golden):
+    """A user-named person and a user-assigned face are never altered by clustering."""
+    locked_face = int(golden.face_ids[5 * FACES_PER_IDENTITY])  # belongs to identity 5
+    person_id = golden.db.insert_person(display_name="Person 999", centroid_bytes=b"\x00" * 512)
+    golden.db.rename_person(person_id, "Protected Person")
+    golden.db.assign_face_to_person(locked_face, person_id, source="user", confidence=1.0)
 
-    db = Database(test_db_file)
+    before = golden.db.get_face_by_id(locked_face)
+    assert before["person_id"] == person_id and before["assign_source"] == "user"
 
-    # 1. Create a user-named person and lock a face to it
-    p_id = db.insert_person(
-        display_name="Person 999",
-        centroid_bytes=b"\x00" * 512,
-    )
-    db.rename_person(p_id, "Arnav Birthday Boy")
-    # Pick a face and assign it as user-assigned
-    test_face_id = 357
-    db.assign_face_to_person(test_face_id, p_id, source="user", confidence=1.0)
+    run_graph_clustering(golden.db, config=GraphClusterConfig(), dry_run=False)
 
-    # Verify locked before clustering
-    f_before = db.get_face_by_id(test_face_id)
-    assert f_before["person_id"] == p_id
-    assert f_before["assign_source"] == "user"
-
-    # 2. Run graph clustering
-    report = run_graph_clustering(db, config=GraphClusterConfig(), dry_run=False)
-
-    # 3. Verify locked face is completely untouched
-    f_after = db.get_face_by_id(test_face_id)
-    p_after = db.get_person_by_id(p_id)
-
-    db.close()
-
-    assert p_after is not None, "User-named person was deleted!"
-    assert p_after["display_name"] == "Arnav Birthday Boy", "User-set name was overwritten!"
-    assert f_after["person_id"] == p_id, f"Face moved from {p_id} to {f_after['person_id']}!"
-    assert f_after["assign_source"] == "user", "assign_source was changed from 'user'!"
-
+    after = golden.db.get_face_by_id(locked_face)
+    person = golden.db.get_person_by_id(person_id)
+    assert person is not None, "User-named person was deleted!"
+    assert person["display_name"] == "Protected Person", "User-set name was overwritten!"
+    assert after["person_id"] == person_id, "Locked face was moved!"
+    assert after["assign_source"] == "user", "assign_source was changed from 'user'!"

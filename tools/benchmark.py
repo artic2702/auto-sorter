@@ -10,7 +10,6 @@ Usage:
 """
 
 import argparse
-import os
 import shutil
 import sys
 import tempfile
@@ -80,7 +79,9 @@ def run_single_benchmark(
 
         results: List[dict] = []
         errors: List[str] = []
-        worker.finished.connect(results.append)
+        # PipelineWorker reports its summary through pipeline_finished(dict); the inherited
+        # QThread.finished signal carries no payload and is not emitted by a direct run().
+        worker.pipeline_finished.connect(results.append)
         worker.error.connect(errors.append)
 
         start_time = time.perf_counter()
