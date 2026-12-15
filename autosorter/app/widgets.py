@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from autosorter.app.icons import get_icon_pixmap
-from autosorter.app.theme import ThemeTokens, get_theme_manager
+from autosorter.app.theme import ThemeTokens, connect_theme_changed, get_theme_manager
 
 
 def _initials_for_name(name: str) -> str:
@@ -88,7 +88,7 @@ class AvatarLabel(QLabel):
         self._display_name: str = ""
         self.setFixedSize(size, size)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        get_theme_manager().theme_changed.connect(self._on_theme_changed)
+        connect_theme_changed(self, "_on_theme_changed")
 
     def _on_theme_changed(self, _tokens: ThemeTokens) -> None:
         self.set_person(self._thumb_path, self._display_name)

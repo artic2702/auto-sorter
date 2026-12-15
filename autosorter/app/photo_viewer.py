@@ -159,6 +159,7 @@ class PhotoViewer(QWidget):
     """Dark immersive photo viewer with arrow navigation, zoom, info drawer, and face tags."""
 
     changed = Signal()
+    closed = Signal()  # emitted after the window has been closed (owners drop their reference)
 
     def __init__(
         self,
@@ -873,3 +874,4 @@ class PhotoViewer(QWidget):
         self._raw_pixmap = None
         self._canvas.clear()
         super().closeEvent(event)
+        self.closed.emit()

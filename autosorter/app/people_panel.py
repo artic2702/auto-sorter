@@ -57,7 +57,7 @@ from PySide6.QtWidgets import (
 )
 
 from autosorter.app.icons import get_icon, get_icon_pixmap
-from autosorter.app.theme import ThemeTokens, get_theme_manager
+from autosorter.app.theme import ThemeTokens, connect_theme_changed, get_theme_manager
 from autosorter.app.widgets import (
     AvatarLabel,
     ElidedLabel,
@@ -1512,7 +1512,7 @@ class PersonCard(QFrame):
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
 
         self._build_ui()
-        get_theme_manager().theme_changed.connect(self._on_theme_changed)
+        connect_theme_changed(self, "_on_theme_changed")
         self._on_theme_changed(get_theme_manager().tokens)
 
     def _build_ui(self) -> None:

@@ -14,11 +14,13 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 import sys
+import weakref
 from typing import Optional
 
 from PySide6.QtCore import QObject, QSettings, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PySide6.QtWidgets import QApplication, QWidget
+from shiboken6 import isValid
 
 from autosorter.paths import package_root
 
@@ -777,6 +779,33 @@ def get_theme_manager() -> ThemeManager:
     if _theme_manager is None:
         _theme_manager = ThemeManager()
     return _theme_manager
+
+
+def connect_theme_changed(widget: QObject, method_name: str) -> None:
+    """Call ``widget.<method_name>(tokens)`` whenever the theme changes, safely.
+
+    The ThemeManager is a process-wide singleton, while cards/tiles are created and destroyed
+    constantly. Connecting their bound methods directly would keep every destroyed widget's
+    Python wrapper alive, and a later theme switch could call into an already-deleted C++
+    object (``RuntimeError``). This helper holds only a weak reference to the widget, ignores
+    the signal if the widget is gone, and disconnects itself when the widget is destroyed.
+    """
+    manager = get_theme_manager()
+    ref = weakref.ref(widget)
+
+    def _forward(tokens) -> None:
+        target = ref()
+        if target is not None and isValid(target):
+            getattr(target, method_name)(tokens)
+
+    def _disconnect(*_args) -> None:
+        try:
+            manager.theme_changed.disconnect(_forward)
+        except (RuntimeError, TypeError):
+            pass
+
+    manager.theme_changed.connect(_forward)
+    widget.destroyed.connect(_disconnect)
 
 
 # Legacy compatibility aliases

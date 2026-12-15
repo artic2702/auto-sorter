@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from autosorter.app.icons import get_icon, get_icon_pixmap
-from autosorter.app.theme import ThemeTokens, get_theme_manager
+from autosorter.app.theme import ThemeTokens, connect_theme_changed, get_theme_manager
 from autosorter.app.widgets import (
     AvatarLabel,
     ElidedLabel,
@@ -138,7 +138,7 @@ class _SimilarResultTile(QFrame):
         self._set_rounded_thumb(self._img_lbl, thumb_path)
         lay.addWidget(self._img_lbl)
 
-        get_theme_manager().theme_changed.connect(self._on_theme_changed)
+        connect_theme_changed(self, "_on_theme_changed")
 
         pct = min(99, max(1, int(round(similarity * 100))))
         score_lbl = QLabel(f"{pct}% match")

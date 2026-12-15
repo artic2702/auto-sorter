@@ -7,28 +7,21 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt, Signal
 from PySide6.QtGui import QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
-    QButtonGroup,
-    QCheckBox,
     QDialog,
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QMenu,
     QMessageBox,
     QPushButton,
-    QRadioButton,
     QScrollArea,
-    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -44,7 +37,7 @@ from autosorter.app.people_panel import (
     recheck_unassigned_faces,
 )
 from autosorter.app.photo_grid import GRID_THUMB_SIZE, PhotoGridModel, PhotoGridView
-from autosorter.app.theme import ThemeTokens, get_theme_manager
+from autosorter.app.theme import ThemeTokens, connect_theme_changed, get_theme_manager
 from autosorter.app.widgets import ElidedLabel, EmptyStateWidget, PageHeader
 from autosorter.core.db import Database
 
@@ -56,179 +49,6 @@ log = logging.getLogger(__name__)
 _ALBUM_TILE_W = 172
 _ALBUM_THUMB_W = 160
 _ALBUM_THUMB_H = 120
-
-
-# ======================================================================
-# ExportOptionsDialog (kept compatible, calm theme)
-# ======================================================================
-
-class ExportOptionsDialog(QDialog):
-    """Dialog for configuring selective export options."""
-
-    def __init__(self, data_folder: Optional[Path] = None, parent=None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Export Library")
-        self.setMinimumWidth(440)
-        self._data_folder = data_folder
-        self._persons: list = []
-        self.export_path: Optional[Path] = None
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(12)
-
-        desc = QLabel(
-            "Copy photos into organized folders. Original photos are never modified."
-        )
-        desc.setProperty("role", "secondary")
-        desc.setWordWrap(True)
-        layout.addWidget(desc)
-
-        hdr1 = QLabel("People")
-        hdr1.setProperty("role", "sectionTitle")
-        layout.addWidget(hdr1)
-
-        self._rb_all_people = QRadioButton("All people")
-        self._rb_all_people.setChecked(True)
-        self._rb_selected_people = QRadioButton("Selected people only")
-        grp = QButtonGroup(self)
-        grp.addButton(self._rb_all_people)
-        grp.addButton(self._rb_selected_people)
-        layout.addWidget(self._rb_all_people)
-        layout.addWidget(self._rb_selected_people)
-
-        self._people_list_container = QWidget()
-        list_layout = QVBoxLayout(self._people_list_container)
-        list_layout.setContentsMargins(20, 2, 0, 4)
-        list_layout.setSpacing(6)
-
-        sel_row = QHBoxLayout()
-        sel_all = QPushButton("Select all")
-        sel_all.setProperty("variant", "link")
-        sel_all.clicked.connect(self._select_all_people)
-        sel_row.addWidget(sel_all)
-        desel_all = QPushButton("Deselect all")
-        desel_all.setProperty("variant", "link")
-        desel_all.clicked.connect(self._deselect_all_people)
-        sel_row.addWidget(desel_all)
-        sel_row.addStretch(1)
-        list_layout.addLayout(sel_row)
-
-        self._people_list = QListWidget()
-        self._people_list.setMaximumHeight(140)
-        self._people_list.itemChanged.connect(lambda _: self._update_ok_button())
-        list_layout.addWidget(self._people_list)
-        layout.addWidget(self._people_list_container)
-        self._people_list_container.setVisible(False)
-
-        self._rb_selected_people.toggled.connect(self._on_people_toggle)
-        self._load_persons()
-
-        hdr2 = QLabel("Smart albums")
-        hdr2.setProperty("role", "sectionTitle")
-        layout.addWidget(hdr2)
-
-        self.cb_group = QCheckBox("Group Photos")
-        self.cb_group.setChecked(True)
-        layout.addWidget(self.cb_group)
-
-        self.cb_unknown = QCheckBox("Unassigned Faces")
-        self.cb_unknown.setChecked(False)
-        layout.addWidget(self.cb_unknown)
-
-        self.cb_docs = QCheckBox("Text & Documents")
-        self.cb_docs.setChecked(True)
-        layout.addWidget(self.cb_docs)
-
-        dest_row = QHBoxLayout()
-        dest_row.addWidget(QLabel("Destination:"))
-        self._dest_label = ElidedLabel("(not selected)", Qt.TextElideMode.ElideMiddle)
-        self._dest_label.setProperty("role", "caption")
-        dest_row.addWidget(self._dest_label, stretch=1)
-        browse_btn = QPushButton("Browse")
-        browse_btn.clicked.connect(self._pick_dest)
-        dest_row.addWidget(browse_btn)
-        layout.addLayout(dest_row)
-
-        btn_row = QHBoxLayout()
-        btn_row.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        btn_row.addWidget(cancel_btn)
-
-        self._ok_btn = QPushButton("Export")
-        self._ok_btn.setProperty("variant", "primary")
-        self._ok_btn.setEnabled(False)
-        self._ok_btn.clicked.connect(self._on_ok_clicked)
-        btn_row.addWidget(self._ok_btn)
-        layout.addLayout(btn_row)
-
-    def _load_persons(self) -> None:
-        if self._data_folder is None:
-            return
-        db_path = self._data_folder / "library.db"
-        if not db_path.is_file():
-            return
-        try:
-            with Database(db_path) as db:
-                self._persons = db.get_all_persons()
-        except Exception:
-            return
-        self._rb_all_people.setText(f"All people ({len(self._persons)})")
-        self._people_list.clear()
-        for p in self._persons:
-            cnt = p["face_count"]
-            item = QListWidgetItem(f"{p['display_name']} ({cnt})")
-            item.setData(Qt.ItemDataRole.UserRole, p["id"])
-            item.setCheckState(Qt.CheckState.Checked)
-            self._people_list.addItem(item)
-
-    def _on_people_toggle(self) -> None:
-        self._people_list_container.setVisible(self._rb_selected_people.isChecked())
-        self._update_ok_button()
-
-    def _select_all_people(self) -> None:
-        for i in range(self._people_list.count()):
-            self._people_list.item(i).setCheckState(Qt.CheckState.Checked)
-        self._update_ok_button()
-
-    def _deselect_all_people(self) -> None:
-        for i in range(self._people_list.count()):
-            self._people_list.item(i).setCheckState(Qt.CheckState.Unchecked)
-        self._update_ok_button()
-
-    def selected_person_ids(self) -> Optional[list]:
-        if self._rb_all_people.isChecked():
-            return None
-        return [
-            self._people_list.item(i).data(Qt.ItemDataRole.UserRole)
-            for i in range(self._people_list.count())
-            if self._people_list.item(i).checkState() == Qt.CheckState.Checked
-        ]
-
-    def _update_ok_button(self) -> None:
-        has_dest = self.export_path is not None
-        if self._rb_selected_people.isChecked():
-            has_people = any(
-                self._people_list.item(i).checkState() == Qt.CheckState.Checked
-                for i in range(self._people_list.count())
-            )
-            self._ok_btn.setEnabled(has_dest and has_people)
-        else:
-            self._ok_btn.setEnabled(has_dest)
-
-    def _pick_dest(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Choose export destination")
-        if folder:
-            self.export_path = Path(folder)
-            self._dest_label.setText(folder)
-            self._update_ok_button()
-
-    def _on_ok_clicked(self) -> None:
-        if self._rb_selected_people.isChecked() and not self.selected_person_ids():
-            QMessageBox.warning(self, "No People Selected", "Select at least one person.")
-            return
-        self.accept()
 
 
 # ======================================================================
@@ -326,7 +146,7 @@ class _AlbumTile(QFrame):
         self._count_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         layout.addWidget(self._count_lbl)
 
-        get_theme_manager().theme_changed.connect(self._on_theme_changed)
+        connect_theme_changed(self, "_on_theme_changed")
         self._on_theme_changed(get_theme_manager().tokens)
 
     def _on_theme_changed(self, t: ThemeTokens) -> None:
