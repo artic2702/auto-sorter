@@ -11,9 +11,7 @@ M3 tests: face embeddings, cosine similarity, database BLOB storage.
 
 from pathlib import Path
 
-import cv2
 import numpy as np
-import pytest
 
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
@@ -194,7 +192,7 @@ class TestDatabaseEmbeddings:
         db.update_embedding(f1, FaceRecognizer.embedding_to_bytes(emb))
 
         # Face without embedding
-        f2 = db.insert_face(img_id, 200, 10, 80, 100, 0.85,
+        _f2 = db.insert_face(img_id, 200, 10, 80, 100, 0.85,
                             thumb_path="/tmp/face_2.jpg")
 
         all_embs = db.get_all_embeddings()

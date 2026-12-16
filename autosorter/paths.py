@@ -9,6 +9,8 @@ def package_root() -> Path:
     if getattr(sys, "frozen", False):  # PyInstaller build
         candidates = []
         if hasattr(sys, "_MEIPASS"):
+            # sys._MEIPASS is PyInstaller's bundled-data root: the "_internal" folder for
+            # onedir builds (what this project ships), or a temp extraction dir for onefile.
             meipass = Path(sys._MEIPASS)
             candidates.extend([
                 meipass / "autosorter",
@@ -28,6 +30,7 @@ def package_root() -> Path:
     return Path(__file__).parent
 
 
+# Bundled ONNX model weights: YuNet (face detector) and SFace (face recognizer).
 MODELS_DIR = package_root() / "models"
 YUNET_MODEL = MODELS_DIR / "face_detection_yunet_2023mar.onnx"
 SFACE_MODEL = MODELS_DIR / "face_recognition_sface_2021dec.onnx"

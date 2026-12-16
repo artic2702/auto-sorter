@@ -9,7 +9,8 @@ of PipelineWorker:
                         detect moved files (SHA-256 reattach), mark missing
   Stage 2: DETECT    — _run_detect_stage: run YuNet face detection on all new images
   Stage 3: EMBED     — _run_embed_stage: run SFace to compute 128-d embeddings for new faces
-  Stage 4: IDENTIFY  — _run_cluster_stage: run incremental centroid clustering on unassigned faces
+  Stage 4: IDENTIFY  — _run_identity_stage: run sparse constrained graph clustering
+                        (graph_cluster.run_graph_clustering) when there are unassigned faces
 
 === WHY ONE WORKER? ===
 1. One button, one progress display — much simpler UX
@@ -22,16 +23,19 @@ SQLite IS the checkpoint. When the pipeline is interrupted:
 - Stage 1: images already in DB with status='processed' are skipped
 - Stage 2: images with face rows are skipped (iter_images_needing_detection)
 - Stage 3: faces with embeddings are skipped (iter_faces_needing_embedding)
-- Stage 4: faces with person_id are skipped (iter_unassigned_faces)
+- Stage 4: skipped when no face is unassigned (count_unassigned_faces); otherwise the graph
+           clustering is re-run over all non-locked faces, never touching user-named people
+           or user-assigned faces
 On restart, each stage picks up exactly where it left off.
 
 === M8 PERFORMANCE ENHANCEMENTS ===
 - Multi-worker thread pool for Stage 2 (face detection is the bottleneck)
 - Speed dial support: Quiet (1) / Normal (half cores) / Fast (all cores)
-- Process priority set to below-normal so the PC stays usable
+- Detection worker threads run at below-normal priority (per thread, Windows) so the PC
+  stays usable
 - Bounded queues cap decoded-image RAM to ~500 MB even at max workers
 - Memory monitoring with backpressure when RSS approaches 1.2 GB
-- Batch DB commits reduce SQLite I/O by ~10x
+- Each image is saved in a single SQLite transaction (a crash never leaves a half-saved image)
 """
 
 import logging
@@ -63,8 +67,7 @@ from autosorter.core.thumbnailer import compute_sha256, generate_thumbnail, _rea
 
 
 # Number of faces to accumulate before committing to SQLite.
-# Reduces I/O: 1 commit per 20 faces instead of 1 commit per face.
-# If the app crashes, at most BATCH_SIZE faces need re-processing (< 1 second).
+# NOTE: currently unused -- Stage 2 commits once per image (one transaction each) instead.
 _BATCH_COMMIT_SIZE = 20
 
 # How often to check memory pressure (every N images in Stage 2)
@@ -83,7 +86,7 @@ class PipelineWorker(QThread):
             Emitted when moving to a new stage.
         progress(done, total, detail_text)
             Emitted after each processed item within a stage.
-        finished(summary_dict)
+        pipeline_finished(summary_dict)
             Emitted when all stages complete. The dict contains counts
             for everything that happened: files scanned, faces found,
             people discovered, files reattached, files missing, etc.
@@ -462,8 +465,9 @@ class PipelineWorker(QThread):
 
     def _run_identity_stage(self, db: Database, summary: dict) -> None:
         """
-        Stage 4: Run incremental centroid clustering on all faces that
-        have embeddings but no person assignment yet.
+        Stage 4: Run sparse constrained graph clustering (graph_cluster) when there are
+        faces with embeddings but no person assignment yet. User-named people and
+        user-assigned faces are preserved.
         """
         # Clean up any orphaned face references (pointing to non-existent persons)
         db.clear_orphaned_person_ids()
@@ -581,7 +585,3 @@ def _detect_one_image(
         })
 
     return results
-"""
-Pipeline Worker module.
-Unified 4-stage background worker for scan→detect→embed→cluster.
-"""

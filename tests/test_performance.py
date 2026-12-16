@@ -10,23 +10,18 @@ Tests cover:
 6. Stage 4 graph clustering performance at scale
 """
 
-import os
-import sys
-import tempfile
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 import cv2
 import numpy as np
-import pytest
 
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
 from autosorter.core.graph_cluster import run_graph_clustering, GraphClusterConfig
 from autosorter.core.perf import (
     SpeedMode,
-    get_cpu_count,
     worker_count_for_mode,
     set_current_thread_below_normal,
     get_rss_bytes,

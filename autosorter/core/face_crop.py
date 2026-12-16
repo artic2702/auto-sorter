@@ -38,9 +38,9 @@ An affine transform is a mathematical operation that can:
   - TRANSLATE it (shift left/right/up/down)
 All at once, in a single step. It's defined by a 2×3 matrix.
 
-OpenCV's cv2.getAffineTransform() computes this matrix given 3 source
-points and 3 destination points. We use the two eye positions + a third
-derived point to compute where the face should end up in the 112×112 output.
+We build that matrix with cv2.getRotationMatrix2D(): it rotates around the midpoint of
+the two eyes so they end up level, and scales so the eye distance matches the 112×112
+output. A translation is then added so the face lands in the right place.
 """
 
 from pathlib import Path

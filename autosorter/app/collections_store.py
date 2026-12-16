@@ -159,7 +159,7 @@ class CollectionsStore:
         matched: List[Any] = []
         seen_ids: Set[Any] = set()
         dirty = False
-        for key, entry in list(mapping.items()):
+        for _key, entry in list(mapping.items()):
             row = None
             sha = entry.get("sha256")
             ep = entry.get("path", "")

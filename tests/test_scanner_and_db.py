@@ -7,15 +7,13 @@ we know exactly what's broken. Tests use "tmp_path" — a temporary
 folder that pytest creates fresh for each test and cleans up after.
 """
 
-import os
 from pathlib import Path
 
 import cv2
 import numpy as np
-import pytest
 
 from autosorter.core.db import Database
-from autosorter.core.scanner import IMAGE_EXTENSIONS, is_image_file, scan_folder
+from autosorter.core.scanner import is_image_file, scan_folder
 from autosorter.core.thumbnailer import compute_sha256, generate_thumbnail
 
 

@@ -6,7 +6,6 @@ This module provides low-level performance controls:
 1. Thread priority — set below-normal so worker threads yield to the UI thread
 2. RSS monitoring — track memory usage to enforce the 1.5 GB cap
 3. Worker count — calculate thread counts for the speed dial
-4. Batch commit — reduce SQLite I/O by batching writes
 
 === WHY BELOW-NORMAL THREAD PRIORITY? ===
 When running face detection on 20,000+ photos, worker threads can max out CPU

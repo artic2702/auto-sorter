@@ -124,7 +124,8 @@ def _score_aspect_ratio(width: int, height: int) -> float:
     """
     Check if the aspect ratio matches common screen aspect ratios.
 
-    Standard screen ratios: 16:9, 9:16, 4:3, 3:4, 18:9, 19.5:9, 20:9.
+    Screen ratios checked (long side / short side, so orientation does not matter):
+    16:9, 19.5:9, 20:9, 21:9 and 18:9.
     Camera photos tend to have 3:2 or 4:3 ratios too, so this signal
     is weaker — it only contributes a partial score.
 

@@ -32,7 +32,7 @@ def test_cancel_stops_submitting():
         started.append(x); time.sleep(0.02); return x
     with ThreadPoolExecutor(2) as ex:
         n=0
-        for i,r,e in run_bounded(ex,range(1000),fn,max_inflight=4,should_cancel=lambda: cancel):
+        for _i,_r,_e in run_bounded(ex,range(1000),fn,max_inflight=4,should_cancel=lambda: cancel):
             n+=1
             if n==5: cancel=True
     assert len(started)<30

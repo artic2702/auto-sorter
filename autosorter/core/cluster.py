@@ -25,19 +25,19 @@ WHY INCREMENTAL (not batch)?
 The centroid is the AVERAGE embedding of all faces in a cluster.
 Think of it as the "center" of the cluster in 128-dimensional space.
 
-Person "Arnav" has 50 photos:
+Person "Alex" has 50 photos:
   centroid = average(embedding_1, embedding_2, ..., embedding_50)
 
-To check if a new face is Arnav, we compare it to Arnav's centroid:
-  similarity(new_face, arnav_centroid) → 0.62  (high → probably Arnav!)
+To check if a new face is Alex, we compare it to Alex's centroid:
+  similarity(new_face, alex_centroid) → 0.62  (high → probably Alex!)
 
 === CONSERVATIVE APPROACH ===
 From the plan: "the app would rather show the same person as two cards
 (1-click Merge fixes it) than mix two different people together."
 
 This means our thresholds are STRICT. We'd rather create "Person 5"
-and "Person 8" that are both Arnav (user merges later) than accidentally
-put Arnav's faces into Dad's cluster (unfixable in M4).
+and "Person 8" that are both Alex (user merges later) than accidentally
+put Alex's faces into Dad's cluster (unfixable in M4).
 
 === MARGIN CHECK ===
 Even if the best score is above threshold, we check the MARGIN:
@@ -47,10 +47,10 @@ If the margin is too small, the face is ambiguous (could be either person)
 → we create a new person instead of guessing wrong.
 
 Example:
-  Face vs Arnav: 0.48
-  Face vs Dad:   0.45
-  Margin: 0.03 < 0.08 → TOO CLOSE! Create new person.
-  (Later, user can merge if it's actually Arnav.)
+  Face vs Alex: 0.48
+  Face vs Dad:  0.47
+  Margin: 0.01 < 0.02 → TOO CLOSE! Create new person.
+  (Later, user can merge if it's actually Alex.)
 """
 
 from collections import defaultdict
@@ -118,12 +118,12 @@ class AssignResult:
 
 class ClusterEngine:
     """
-    Incremental face clustering engine with complete-linkage drift protection.
+    Incremental face clustering engine with top-K member drift protection.
 
     Features:
     1. Vectorized candidate ranking via matrix multiplication against centroids.
-    2. Complete-linkage validation: checks candidate against all existing members
-       of the target person (min similarity >= 0.48, avg >= 0.52).
+    2. Top-K member validation: the candidate must also be close to the existing members
+       of the target person (average of its TOP_K_MEMBERS best matches >= T_TOP_K).
     3. Mathematical drift immunity: ensures distinct individuals can never be merged.
     """
 
@@ -223,8 +223,8 @@ class ClusterEngine:
 
         # Filter candidates by co-occurrence constraint:
         # If image_id is already present in this person's photos, only allow if
-        # similarity is near-identical (> 0.65, e.g. mirror reflection, panorama, or identical embeddings).
-        # For standard inter-person similarities (< 0.65), a person cannot appear twice in the same photo.
+        # similarity is near-identical (>= 0.95, e.g. mirror reflection, panorama, or identical embeddings).
+        # For standard inter-person similarities (< 0.95), a person cannot appear twice in the same photo.
         sorted_indices = np.argsort(similarities)[::-1]
         valid_indices = []
         for i in sorted_indices:
@@ -394,7 +394,7 @@ def consolidate_clusters(db: Database, merge_threshold: float = T_MERGE_CENTROID
     separate cards due to streaming order or variations across photos (e.g. with/without glasses).
 
     Safety rules:
-    - Never merge two persons if BOTH have different user-set names (e.g. 'Arnav' and 'Dad').
+    - Never merge two persons if BOTH have different user-set names (e.g. 'Alex' and 'Dad').
     - If one person is user-named and the other is auto-named, merge into the user-named person.
     - If both are auto-named, merge into the person with more photos.
 

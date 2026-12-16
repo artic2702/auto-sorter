@@ -15,7 +15,7 @@ def setup_logging(data_folder: Path | None = None) -> None:
 
     formatter = logging.Formatter(_LOG_FORMAT)
 
-    # Ensure single console handler
+    # Reuse a single console handler so repeated setup_logging() calls don't duplicate lines.
     console_handler = None
     for h in root.handlers:
         if isinstance(h, logging.StreamHandler) and not isinstance(h, RotatingFileHandler):

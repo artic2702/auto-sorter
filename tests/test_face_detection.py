@@ -11,7 +11,6 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import pytest
 
 from autosorter.core.db import Database
 from autosorter.core.face_detect import DetectedFace, FaceDetector
@@ -152,14 +151,14 @@ class TestDatabaseFaces:
         db = Database(tmp_path / "test.db")
 
         # Image 1: processed, no faces → needs detection
-        id1 = db.upsert_image("a.jpg", 100, 1.0, status="processed")
+        _id1 = db.upsert_image("a.jpg", 100, 1.0, status="processed")
 
         # Image 2: processed, has faces → already done
         id2 = db.upsert_image("b.jpg", 200, 2.0, status="processed")
         db.insert_face(id2, 10, 10, 50, 50, 0.9)
 
         # Image 3: pending (not yet thumbnailed) → not ready
-        id3 = db.upsert_image("c.jpg", 300, 3.0, status="pending")
+        _id3 = db.upsert_image("c.jpg", 300, 3.0, status="pending")
 
         needing = list(db.iter_images_needing_detection())
         assert len(needing) == 1

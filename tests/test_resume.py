@@ -12,17 +12,13 @@ Tests cover:
 """
 
 import os
-import sqlite3
-import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
-import pytest
 
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
-from autosorter.core.scanner import scan_folder, ScanResult
+from autosorter.core.scanner import scan_folder
 
 
 # ──────────────────────────────────────────────────────────────────────
