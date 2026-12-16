@@ -9,13 +9,16 @@ Covers:
 5. Zero network telemetry verification (imports and modules do not initiate external connections)
 """
 
+import importlib.util
+import re
 import sys
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from autosorter.paths import APP_ICON, MODELS_DIR, SFACE_MODEL, YUNET_MODEL, package_root
+from autosorter.paths import APP_ICON, package_root
 
 
 REPO_ROOT = Path(__file__).parent.parent.resolve()
@@ -70,6 +73,55 @@ class TestSpecConfiguration:
     def test_onedir_collect(self, spec_content):
         assert "COLLECT(" in spec_content
         assert 'name="AutoSorter"' in spec_content
+
+    def test_hiddenimports_covers_active_autosorter_modules(self, spec_content):
+        pkg_dir = REPO_ROOT / "autosorter"
+        expected = []
+        for py_file in sorted(pkg_dir.rglob("*.py")):
+            if py_file.name in ("__init__.py", "__main__.py", "scan_worker.py"):
+                continue
+            rel = py_file.relative_to(REPO_ROOT).with_suffix("")
+            expected.append(".".join(rel.parts))
+
+        quoted = set(re.findall(r'"(autosorter(?:\.[a-zA-Z0-9_]+)+)"', spec_content))
+        missing = [mod for mod in expected if mod not in quoted]
+        assert not missing, f"Missing modules in autosorter.spec hiddenimports: {missing}"
+
+
+class TestPackagingBuildScript:
+    """Verify packaging/build.py avoids package name collisions and keeps version synced."""
+
+    @staticmethod
+    def _load_build_module():
+        spec = importlib.util.spec_from_file_location(
+            "autosorter_build_script", PACKAGING_DIR / "build.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_load_generate_app_icon_avoids_third_party_packaging_collision(self, tmp_path):
+        import packaging  # third-party PyPI package already installed in dev/build env
+
+        assert hasattr(packaging, "__file__") and "packaging" in sys.modules
+        build_mod = self._load_build_module()
+        gen_fn = build_mod._load_generate_app_icon(PACKAGING_DIR)
+        ico_path, png_path = gen_fn(tmp_path)
+        assert ico_path.is_file() and ico_path.stat().st_size > 1000
+        assert png_path.is_file() and png_path.stat().st_size > 1000
+
+    def test_version_single_source_consistent(self):
+        import autosorter
+
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        build_mod = self._load_build_module()
+        iss_text = (PACKAGING_DIR / "installer.iss").read_text(encoding="utf-8")
+        match = re.search(r'#define\s+MyAppVersion\s+"([^"]+)"', iss_text)
+
+        assert pyproject["project"]["version"] == autosorter.__version__
+        assert build_mod._read_app_version(REPO_ROOT) == autosorter.__version__
+        assert match is not None and match.group(1) == autosorter.__version__
 
 
 class TestInnoSetupConfiguration:

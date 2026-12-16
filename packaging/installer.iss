@@ -2,7 +2,9 @@
 ; Produces a standalone, single-file Windows installer that operates 100% offline.
 
 #define MyAppName "Auto-Sorter"
+#ifndef MyAppVersion
 #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "AutoSorter"
 #define MyAppURL "https://github.com/artic2702/auto-sorter"
 #define MyAppExeName "AutoSorter.exe"

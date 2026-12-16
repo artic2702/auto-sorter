@@ -4,7 +4,6 @@ PyInstaller specification file for Auto-Sorter.
 Builds a standalone onedir distribution for Windows with zero external runtime dependencies.
 """
 
-import sys
 from pathlib import Path
 
 block_cipher = None
@@ -39,9 +38,15 @@ hiddenimports = [
     "concurrent.futures",
     "autosorter",
     "autosorter.paths",
+    "autosorter.logging_setup",
+    "autosorter.core.bounded",
+    "autosorter.core.cluster",
     "autosorter.core.db",
+    "autosorter.core.doc_classifier",
+    "autosorter.core.export",
     "autosorter.core.scanner",
     "autosorter.core.thumbnailer",
+    "autosorter.core.face_crop",
     "autosorter.core.face_detect",
     "autosorter.core.face_embed",
     "autosorter.core.graph_cluster",

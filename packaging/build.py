@@ -9,11 +9,34 @@ Workflow:
 5. Print build artifacts summary
 """
 
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Callable
+
+
+def _load_generate_app_icon(packaging_dir: Path) -> Callable[[Path], tuple[Path, Path]]:
+    """Load generate_icon.py by path so it never collides with PyPI's `packaging` package."""
+    icon_script = packaging_dir / "generate_icon.py"
+    spec = importlib.util.spec_from_file_location("autosorter_generate_icon", icon_script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load icon generator at {icon_script}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.generate_app_icon
+
+
+def _read_app_version(repo_root: Path) -> str:
+    """Return autosorter.__version__ from the repository root."""
+    repo_str = str(repo_root)
+    if repo_str not in sys.path:
+        sys.path.insert(0, repo_str)
+    import autosorter
+
+    return autosorter.__version__
 
 
 def find_iscc() -> Path | None:
@@ -38,17 +61,16 @@ def run_build(skip_installer: bool = False) -> int:
     repo_root = Path(__file__).parent.parent.resolve()
     packaging_dir = repo_root / "packaging"
     dist_dir = repo_root / "dist"
-    build_dir = repo_root / "build"
 
     print("=" * 60)
-    print("Auto-Sorter M9 Build Pipeline")
+    print("Auto-Sorter Build Pipeline")
     print("=" * 60)
 
     # Step 1: Ensure icons exist
     ico_path = packaging_dir / "app.ico"
     if not ico_path.exists():
         print("\n[1/4] Generating application icons...")
-        from packaging.generate_icon import generate_app_icon
+        generate_app_icon = _load_generate_app_icon(packaging_dir)
         generate_app_icon(packaging_dir)
     else:
         print("\n[1/4] Application icons already exist.")
@@ -110,20 +132,21 @@ def run_build(skip_installer: bool = False) -> int:
         print("Please install Inno Setup 6 to compile the installer.")
         return 0
 
+    version = _read_app_version(repo_root)
     print(f"  Found ISCC at: {iscc_path}")
     iss_file = packaging_dir / "installer.iss"
-    iscc_cmd = [str(iscc_path), str(iss_file)]
+    iscc_cmd = [str(iscc_path), f"/DMyAppVersion={version}", str(iss_file)]
 
     ret = subprocess.run(iscc_cmd, cwd=str(packaging_dir))
     if ret.returncode != 0:
         print("ERROR: Inno Setup compilation failed!")
         return ret.returncode
 
-    installer_exe = dist_dir / "installer" / "AutoSorter-Setup-0.1.0.exe"
+    installer_exe = dist_dir / "installer" / f"AutoSorter-Setup-{version}.exe"
     if installer_exe.is_file():
         size_mb = installer_exe.stat().st_size / (1024 * 1024)
         print("\n" + "=" * 60)
-        print(f"SUCCESS: Installer created successfully!")
+        print("SUCCESS: Installer created successfully!")
         print(f"Output: {installer_exe}")
         print(f"Size:   {size_mb:.2f} MB")
         print("=" * 60)
