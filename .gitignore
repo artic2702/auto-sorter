@@ -1,12 +1,21 @@
 # Python & Virtual Environments
 .venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
+*.egg
 *.egg-info/
+
+# Environment & Logs
+.env
+.env.*
+*.log
 
 # Testing & Linting
 .pytest_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 before.txt
 
 # Build & Packaging
@@ -27,8 +36,12 @@ library.db-*
 # IDE / OS
 .vscode/
 .idea/
+.DS_Store
 Thumbs.db
 desktop.ini
+*.tmp
+*.bak
+*.swp
 
 # Study & Notes
 docs/fullstudyofproject/

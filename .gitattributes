@@ -1,0 +1,11 @@
+# Normalize text files to LF in Git; preserve CRLF for Windows-only Inno Setup script
+* text=auto eol=lf
+*.iss text eol=crlf
+*.svg text eol=lf
+
+# Binary assets (no text diff or EOL conversion)
+*.onnx binary
+*.png binary
+*.ico binary
+*.jpg binary
+*.jpeg binary
