@@ -14,7 +14,7 @@ Set up the project foundation so that one command opens an empty window, and the
 **Solution**: A **virtual environment** is an isolated Python installation just for THIS project. It lives inside the `.venv/` folder.
 
 ```
-D:\Auto_sorter\
+auto-sorter/
   .venv/                    ← isolated Python + packages
     Scripts/
       python.exe            ← THIS Python, with OUR packages
@@ -49,7 +49,7 @@ Some libraries (like PySide6, OpenCV) ship pre-built binary "wheels" for specifi
 ### 2. Project Structure
 
 ```
-D:\Auto_sorter\
+auto-sorter/
   autosorter/               ← The main Python PACKAGE (our code)
     __init__.py             ← Makes this folder a package; sets __version__
     __main__.py             ← Entry point: runs when you do "python -m autosorter"
@@ -69,7 +69,6 @@ D:\Auto_sorter\
   requirements.txt          ← List of packages to install
   pyproject.toml            ← Project metadata + pytest config
   README.md                 ← Project description
-  PLAN.md                   ← Detailed roadmap
 ```
 
 **Key rule**: `__init__.py` makes a folder into a Python package. Without it, `from autosorter.app import main_window` would fail with `ModuleNotFoundError`.

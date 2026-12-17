@@ -93,12 +93,12 @@ def recompute_person_centroid(self, person_id: int) -> None:
 
 ### 3. 1-Click Merge Architecture
 
-When Person A ("Arnav with glasses") and Person B ("Arnav without glasses") are merged into Person A:
+When Person A ("Alex with glasses") and Person B ("Alex without glasses") are merged into Person A:
 
 ```
 Before Merge:
-Person 1 (Arnav):   [Face 10, Face 12]       Centroid = C_1
-Person 2 (Arnav 2): [Face 45, Face 46, Face 50] Centroid = C_2
+Person 1 (Alex):   [Face 10, Face 12]       Centroid = C_1
+Person 2 (Alex 2): [Face 45, Face 46, Face 50] Centroid = C_2
 
 Execute db.merge_persons(source_id=2, target_id=1):
 1. UPDATE faces SET person_id = 1, assign_source = 'user' WHERE person_id = 2
@@ -107,7 +107,7 @@ Execute db.merge_persons(source_id=2, target_id=1):
 4. Pick highest-quality face among all 5 as cover avatar.
 
 After Merge:
-Person 1 (Arnav):   [Face 10, Face 12, Face 45, Face 46, Face 50] (5 photos)
+Person 1 (Alex):   [Face 10, Face 12, Face 45, Face 46, Face 50] (5 photos)
 Person 2:           DELETED
 ```
 
@@ -148,7 +148,7 @@ When viewing a full photograph with multiple people:
            return
    ```
 5. A popup menu appears directly at the clicked face showing:
-   - Current assignment (`👤 Person: Arnav` or `Unassigned`)
+   - Current assignment (`👤 Person: Alex` or `Unassigned`)
    - `➡️ Assign / Move to Person...`
    - `❌ Remove from Person (Unassign)`
    - `⭐ Set as Cover Face`

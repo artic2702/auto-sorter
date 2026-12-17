@@ -150,10 +150,10 @@ encoded.tofile(str(thumb_path))
 This is a critical Windows-specific issue:
 ```python
 # ❌ BROKEN on Windows with Unicode paths:
-img = cv2.imread("D:\\Photos\\अर्णव\\pic.jpg")   # Returns None silently!
+img = cv2.imread("D:\\Photos\\परिवार\\pic.jpg")   # Returns None silently!
 
 # ✅ WORKS with any filename:
-raw = np.fromfile("D:\\Photos\\अर्णव\\pic.jpg", dtype=np.uint8)
+raw = np.fromfile("D:\\Photos\\परिवार\\pic.jpg", dtype=np.uint8)
 img = cv2.imdecode(raw, cv2.IMREAD_COLOR)         # Works perfectly!
 ```
 `cv2.imread()` uses C's `fopen()` internally, which can't handle Unicode paths on Windows. `np.fromfile()` uses Python's file I/O, which handles them correctly.

@@ -1,5 +1,7 @@
 # 📚 Auto-Sorter Learning Guide
 
+> **Historical Context:** These guides capture the original M0–M7 milestone notes written as Auto-Sorter's core engine and first UI were built. Several parts of the codebase later evolved beyond M7 — notably sparse graph clustering in `autosorter/core/graph_cluster.py`, M8 Speed Dial and RSS backpressure controls (`autosorter/core/perf.py`), M9 PyInstaller/Inno Setup packaging (`packaging/`), and the redesigned 8-page desktop UI. The original explanations below are preserved for architectural context.
+
 This folder contains detailed study notes for each milestone of the Auto-Sorter project.
 Read them in order — each one builds on the previous.
 
@@ -13,11 +15,4 @@ Read them in order — each one builds on the previous.
 | [M5_corrections.md](M5_corrections.md) | M5 — Corrections | 1-click merge, not-this-person, reassign, box-click assign |
 | [M6_resume_incremental.md](M6_resume_incremental.md) | M6 — Resume & Incremental | Unified pipeline, crash-safe resume, SHA-256 reattach, upsert fix |
 | [M7_albums_and_export.md](M7_albums_and_export.md) | M7 — Albums & Safe Export | Virtual smart albums, document classifier heuristics, non-destructive export |
-
-*More guides will be added as we complete each milestone!*
-
----
-
-### 🛠️ Real-World Engineering Challenges
-Check out [Challenges We Faced](../challenges_we_faced/README.md) for in-depth post-mortems on the toughest bugs and algorithmic traps solved in this project.
 

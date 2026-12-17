@@ -5,7 +5,7 @@
 Provide intelligent organization and safe export tools without touching or risking user originals:
 1. **Virtual Smart Albums** — Instant browsing for **Group Photos**, **Unknown Faces**, and **Text & Documents** (powered by zero-copy SQLite queries).
 2. **Lightweight Document/Screenshot Classifier** — High-speed heuristic scoring (< 5ms per image) that separates screenshots, receipts, and text graphics from camera photos without heavy ML dependencies.
-3. **Non-Destructive Safe Export Engine** — An export pipeline that copies photos into clean, organized person folders (`Export/Arnav/IMG_001.jpg`), duplicates group photos into each participant's folder, resolves filename collisions, and supports resumable copying.
+3. **Non-Destructive Safe Export Engine** — An export pipeline that copies photos into clean, organized person folders (`Export/Alex/IMG_001.jpg`), duplicates group photos into each participant's folder, resolves filename collisions, and supports resumable copying.
 
 ---
 
@@ -107,7 +107,6 @@ The Export feature copies files to a user-selected external directory. It follow
 | `autosorter/core/pipeline_worker.py` | MODIFIED | Integrated inline document classification during Stage 1 thumbnail generation |
 | `autosorter/app/main_window.py` | MODIFIED | Integrated Albums panel into the main layout between People and the photo grid |
 | `tests/test_m7_albums.py` | NEW | 31 comprehensive unit tests covering queries, heuristics, and export engine |
-| `PLAN.md` | MODIFIED | Marked M7 as complete in progress list and decisions log |
 
 ---
 

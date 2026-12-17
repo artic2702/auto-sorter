@@ -89,7 +89,7 @@ When a user reorganizes their photo folder (moves files to subfolders, renames t
 
 ```
 Before:  /Photos/vacation/beach.jpg   SHA256=abc123
-                                       ↳ 3 faces detected, assigned to Arnav, Mom, Dad
+                                       ↳ 3 faces detected, assigned to Alex, Mom, Dad
 
 User moves file:  /Photos/2024/summer/beach.jpg
 

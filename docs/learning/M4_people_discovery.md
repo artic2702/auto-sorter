@@ -91,7 +91,7 @@ MARGIN_MIN = 0.03    # Separation over second-best match
 A **centroid** is the average embedding of all faces belonging to a person:
 
 ```
-Person "Arnav" has 3 faces:
+Person "Alex" has 3 faces:
   Face 1: [0.82, -0.15, 0.43, ...]
   Face 2: [0.80, -0.17, 0.45, ...]
   Face 3: [0.79, -0.14, 0.44, ...]
@@ -177,13 +177,13 @@ MARGIN_MIN = 0.04  →  "Best match must beat second-best by this much"
 
 **The margin check prevents ambiguous assignments:**
 ```
-Face vs Arnav: 0.42
+Face vs Alex: 0.42
 Face vs Dad:   0.40
 Margin: 0.02 < 0.04 → TOO CLOSE! Create new person.
 
-Face vs Arnav: 0.42
+Face vs Alex: 0.42
 Face vs Mom:   0.15
-Margin: 0.27 > 0.04 → CLEAR WINNER! Assign to Arnav.
+Margin: 0.27 > 0.04 → CLEAR WINNER! Assign to Alex.
 ```
 
 **Conservative philosophy: prefer splitting over merging.**
@@ -219,7 +219,7 @@ For 100 persons, this computes all 100 similarities in **one CPU instruction bat
 Rename uses two database columns:
 
 ```sql
-display_name     TEXT     -- "Person 1" → user changes to "Arnav"
+display_name     TEXT     -- "Person 1" → user changes to "Alex"
 name_is_user_set INTEGER  -- 0 = auto-generated, 1 = user named
 ```
 
