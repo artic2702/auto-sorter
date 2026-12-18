@@ -17,9 +17,11 @@ Point Auto-Sorter at a folder of photos on your Windows PC. It scans your librar
 
 ## Contents
 
-- [What You Can Do](#what-you-can-do)
-- [Privacy & Where Your Data Lives](#privacy--where-your-data-lives)
+- [Features](#features)
 - [Getting Started (Windows)](#getting-started-windows)
+- [How to Use Auto-Sorter](#how-to-use-auto-sorter)
+  - [Keyboard Shortcuts](#keyboard-shortcuts)
+- [Privacy & Where Your Data Lives](#privacy--where-your-data-lives)
 - [Screenshots](#screenshots)
 - [Current Scope & Known Limitations](#current-scope--known-limitations)
 - [Architecture & Technical Details](#architecture--technical-details)
@@ -28,34 +30,19 @@ Point Auto-Sorter at a folder of photos on your Windows PC. It scans your librar
 
 ---
 
-## What You Can Do
+## Features
 
-Auto-Sorter organizes a chosen photo folder across eight views plus a full-resolution viewer:
-
-- **Home:** Pick a photo folder, start or pause a scan with live progress and ETA, and jump straight into recent photos and discovered people.
-- **Photos & Favorites:** Browse your entire library (or favorited shots) in a virtualized grid with hover hearts and multi-select bulk actions (favorite, add to album, or copy-export).
-- **People:** View clustered person cards, rename people cleanly (user-chosen names stay protected on future re-scans), merge duplicate clusters with undo support, hide people, or split/reassign individual faces.
-- **Albums:** Browse automatic smart albums (**Group Photos**, **Unassigned Faces**, and **Text & Documents**) alongside custom user-created albums. Unassigned Faces supports batch reassignment and removing unwanted non-face detections without touching image files.
-- **Similar:** Find visually similar faces across your library for any chosen face or person.
-- **Export:** Copy selected people or smart albums into clean external folders (with Windows-safe folder names, collision handling, resumable copies, and duplicate placement of group photos into each selected person's folder). Exporting into your original photo folder is blocked.
-- **Settings:** Switch light/dark/system theme, adjust scan Speed Dial (`Quiet`, `Normal`, `Fast`), or choose a custom data-storage location for `.autosorter/`.
-- **Photo Viewer & Search:** Double-click any photo for wheel/button zoom, panning, metadata inspection, clickable face tags, and a debounced top-bar search across people and albums.
-
-**Supported formats:** JPEG (`.jpg`, `.jpeg`), PNG, BMP, TIFF (`.tif`, `.tiff`), WebP, HEIC/HEIF, and camera RAW formats (`.cr2`, `.cr3`, `.nef`, `.nrw`, `.arw`, `.srf`, `.sr2`, `.dng`, `.raf`, `.orf`, `.rw2`, `.pef`).
-
----
-
-## Privacy & Where Your Data Lives
-
-Auto-Sorter stores all library data locally in two places on your PC:
-
-| Location | What is stored | Notes |
-|---|---|---|
-| `<photo_folder>/.autosorter/` *(or your custom data folder)* | `library.db` (SQLite WAL: paths, hashes, boxes, 128-D embeddings, person labels), `thumbs/` (256 px photo thumbnails), `face_thumbs/` (112×112 aligned face-crop thumbnails), `collections.json` (favorites, custom albums, hidden people), `<data_folder>/autosorter.log` (rotating log) | Stored as **unencrypted local files**. Keep `.autosorter/` private and out of shared/public folders or cloud backups if biometric/metadata privacy matters. |
-| Windows Registry via Qt `QSettings` (`AutoSorter` / `Auto-Sorter`) | Only 3 UI preferences: `ui/theme`, `ui/geometry`, `pipeline/speed_mode` | No photo paths, filenames, person names, or face data are written here. |
-
-- **Static network & privacy audit:** Application code ([autosorter/](autosorter)), [tools/](tools), [packaging/](packaging), installer configuration ([packaging/installer.iss](packaging/installer.iss)), and automated checks (`TestOfflineZeroNetworkIntegrity`) contain zero outbound HTTP/socket calls, analytics, or telemetry. (The only desktop-service call in the app opens your local export folder in Windows Explorer via `file://` when you click **Open folder** after exporting.)
-- **Verification caveat:** Offline isolation has been verified statically across the codebase, dependencies, and packaging scripts rather than with a live OS packet-capture harness.
+- **Automatic local face discovery & grouping:** Detects faces on CPU and groups photos by person without cloud uploads or accounts.
+- **Protected manual corrections with undo:** Rename people once, merge duplicate cards (with an instant **Undo** toast), move misplaced faces to an existing or brand-new person, hide background strangers, or permanently remove false non-face detections without touching your photo files.
+- **Pause, close, and resume anytime:** Scanning saves progress per image in SQLite WAL. Re-scanning skips unchanged files and re-links moved or renamed photos via SHA-256 content hashes without losing your person labels.
+- **Zero-copy Smart & Custom Albums:** Automatic views for **Group Photos** (2+ identified people), **Unassigned Faces** (with batch **Recheck** and multi-select reassignment), and **Text & Documents** (fast local screenshot/receipt/slide heuristics), plus custom user albums.
+- **Visual face similarity search (`Similar`):** Pick any face to find the closest matching faces across your library ranked by cosine similarity.
+- **Virtualized gallery & Favorites:** Smoothly browse large libraries in **Photos** and **Favorites** with hover hearts and multi-select batch actions (favorite, add to album, or copy-export).
+- **Dark full-resolution Photo Viewer:** Wheel/button zoom, drag and keyboard panning, clickable face bounding boxes with quick-assign menus, and an expandable file metadata drawer.
+- **Instant search:** Debounced top-bar search across named people and smart/custom albums.
+- **Safe, resumable folder export:** Copy all or selected people and smart albums into clean Windows-safe folders outside your source library, with automatic `_2`/`_3` filename collision handling and duplicate placement of group photos into each participant's folder.
+- **Configurable Speed Dial, themes & storage:** Choose **Follow system**, **Light**, or **Dark** theme; tune background CPU usage (**Quiet**, **Normal**, **Fast**); or store `.autosorter/` on a separate drive/SSD.
+- **Broad image & camera RAW support:** JPEG (`.jpg`, `.jpeg`), PNG, BMP, TIFF (`.tif`, `.tiff`), WebP, HEIC/HEIF, and camera RAW formats (`.cr2`, `.cr3`, `.nef`, `.nrw`, `.arw`, `.srf`, `.sr2`, `.dng`, `.raf`, `.orf`, `.rw2`, `.pef`).
 
 ---
 
@@ -87,6 +74,86 @@ python packaging/build.py --skip-installer
 ```
 
 This builds a self-contained onedir bundle in `dist/AutoSorter/` (`AutoSorter.exe` plus both bundled ONNX models). If you also have **Inno Setup 6** (`ISCC.exe`) installed locally, omit `--skip-installer` (`python packaging/build.py`) to compile the offline Windows installer in `dist/installer/`.
+
+---
+
+## How to Use Auto-Sorter
+
+### 1. Choose Your Photo Folder & Scan (`Home`)
+1. Launch Auto-Sorter and click **Choose photo folder** on the **Home** screen (or click **Change** anytime later to switch libraries).
+2. Click **Scan** to start indexing your folder and its subfolders.
+   - Live progress, current stage, percentage, and estimated time remaining appear on **Home** and in the sidebar footer while you browse other views.
+   - Click **Cancel** (or close the window) at any time to pause safely — clicking **Scan** later resumes from where it stopped.
+   - Whenever you add new photos or reorganize subfolders, click **Scan** again to index only what changed.
+
+### 2. Name, Merge & Refine People (`People`)
+1. Open **People** in the left sidebar to see discovered person cards sorted by photo count.
+2. **Name a person:** Hover a card and click the rename icon, right-click the card and choose **Rename**, press **`F2`** on a focused card, or open the person and click **Rename**. Type a name and press **`Enter`**. User-set names stay protected on future re-scans.
+3. **Merge split cards:** If the same person appears across two cards (for example, different lighting or glasses), click **Merge** (or right-click → **Merge with...**), filter by name, pick the target person, and confirm. Use the **Undo** button on the toast banner if you need to revert immediately.
+4. **Clean up individual faces:** Click a person card to open their face grid:
+   - Click **Check misplaced** to highlight low-confidence outlier faces for review.
+   - Right-click any face for **View full photo**, **Move to new person...**, **Move to existing person...**, **Set as cover photo**, **Not this person** (returns the face to Unassigned), or **Remove face permanently...** (deletes a false non-face box without modifying the photo).
+   - For bulk edits, click **Select** to pick multiple faces and use the bottom action bar (**Select all**, **Not this person**, **Remove**, **Shift to person...**, **Clear**).
+5. **Hide background people:** Right-click a card → **Hide person** (or click the hide icon on hover) to hide passersby from your main grid. Restore hidden people anytime under **Settings → Hidden people → Restore**.
+
+### 3. Browse Photos, Favorites & Albums (`Photos`, `Favorites`, `Albums`)
+- **All Photos & Favorites:** Open **Photos** (or **Favorites**) to scroll your library. Hover any thumbnail and click the **heart** icon to favorite or unfavorite it. Click **Select** to multi-select photos and **Favorite** / **Unfavorite**, **Add to album**, or **Export** copies to a folder.
+- **Smart Albums (`Albums`):**
+  - **Group Photos:** Every photo containing 2 or more distinct identified people.
+  - **Unassigned Faces:** Faces that could not be matched confidently yet. Click **Recheck** after naming/merging people to automatically match remaining faces, click once to select faces for **Shift to person...** or **Remove**, or click a selected face again (or right-click → **View full photo**) to open the full image.
+  - **Text & Documents:** Screenshots, receipts, slides, and text graphics separated automatically.
+- **Custom Albums:** Click **New album** in **Albums** (or choose **Add to album → New album...** from **Photos**). Right-click any custom album tile to **Rename** or **Delete album** (original files on disk are never touched).
+
+### 4. Inspect Photos, Tag Faces & Search (`Photo Viewer`, `Similar`, Top Bar)
+- **Photo Viewer:** Click any photo tile in **Home**, **Photos**, **Favorites**, or **Albums** to open the full-resolution viewer:
+  - Toggle **Face tags** (`T`) and click any face box on the image to view its current label, **Assign / Move to person...**, mark **Not this person**, **Set as cover photo**, or launch **Find similar faces**.
+  - Zoom with the mouse wheel or toolbar buttons (`+`, `-`, **Fit**), drag to pan when zoomed in, toggle **Favorite** (`F`), or open the **Info** drawer (`I`) for resolution, file size, and path details.
+- **Find Similar Faces (`Similar`):** Open **Similar** from the sidebar (or via **Find similar faces** in Photo Viewer) and click a face chip under **Choose a face to match** to inspect the closest visual matches across your library, with one-click **Open photo**.
+- **Top-Bar Search:** Type into **Search people or albums** at the top left and press **`Enter`** (or wait 200 ms) to jump straight to a matching person or album.
+
+### 5. Export Organized Folders (`Export`)
+1. Open **Export** in the bottom section of the sidebar.
+2. **Choose what to copy:** Select **All people** or **Selected people only** (using **Select all** / **Select none** as needed), and optionally include **Group photos (2+ people)**, **Unassigned faces**, and **Text & Documents**.
+3. **Choose where to save:** Click **Choose folder...** and pick a destination folder **outside** your active photo folder (exporting inside the source photo folder is blocked so exported copies aren't re-indexed).
+4. **Run export:** Click **Start export**. Auto-Sorter copies files into sanitized person/album subfolders, duplicates group photos into each selected participant's folder, resolves filename collisions (`_2`, `_3`), and skips identical files if you re-run an interrupted export. Click **Open folder** on the completion toast to view the result in Windows Explorer.
+
+### 6. Adjust Theme, Scan Speed & Data Location (`Settings`)
+- **Appearance:** Choose **Follow system**, **Light**, or **Dark**.
+- **Scan Speed Dial:**
+  - **Quiet** — 1 worker thread for minimal CPU and battery impact while multitasking.
+  - **Normal** — half of logical CPU cores for everyday background scanning.
+  - **Fast** — all logical CPU cores for large initial imports.
+- **Folders:** Switch your active **Photo folder**, or click **Change...** next to **Data folder** to store `.autosorter/` (`library.db`, thumbnails, and logs) in a custom directory (for example on a fast internal SSD when scanning an external hard drive).
+- **Hidden people:** Click **Restore** next to any hidden person to show them in **People** again.
+
+### Keyboard Shortcuts
+
+| Where | Shortcut | Action |
+|---|---|---|
+| **People cards** | `F2` | Rename focused person card |
+| **Cards & sidebar rows** | `Enter` / `Space` | Open or activate focused item |
+| **Selection & inline edits** | `Esc` | Cancel inline rename / exit selection |
+| **Photo Viewer** | `Left` / `Right` | Previous / next photo |
+| **Photo Viewer** | `+` (`=`) / `-` / `0` | Zoom in / zoom out / reset to **Fit** |
+| **Photo Viewer** | `Shift + Arrow keys` *(or `Up` / `Down`)* | Pan zoomed photo |
+| **Photo Viewer** | `T` | Toggle **Face tags** overlay |
+| **Photo Viewer** | `I` | Toggle file **Info** drawer |
+| **Photo Viewer** | `F` | Toggle **Favorite** on current photo |
+| **Photo Viewer** | `Esc` | Close Photo Viewer |
+
+---
+
+## Privacy & Where Your Data Lives
+
+Auto-Sorter stores all library data locally in two places on your PC:
+
+| Location | What is stored | Notes |
+|---|---|---|
+| `<photo_folder>/.autosorter/` *(or your custom data folder)* | `library.db` (SQLite WAL: paths, hashes, boxes, 128-D embeddings, person labels), `thumbs/` (256 px photo thumbnails), `face_thumbs/` (112×112 aligned face-crop thumbnails), `collections.json` (favorites, custom albums, hidden people), `<data_folder>/autosorter.log` (rotating log) | Stored as **unencrypted local files**. Keep `.autosorter/` private and out of shared/public folders or cloud backups if biometric/metadata privacy matters. |
+| Windows Registry via Qt `QSettings` (`AutoSorter` / `Auto-Sorter`) | Only 3 UI preferences: `ui/theme`, `ui/geometry`, `pipeline/speed_mode` | No photo paths, filenames, person names, or face data are written here. |
+
+- **Static network & privacy audit:** Application code ([autosorter/](autosorter)), [tools/](tools), [packaging/](packaging), installer configuration ([packaging/installer.iss](packaging/installer.iss)), and automated checks (`TestOfflineZeroNetworkIntegrity`) contain zero outbound HTTP/socket calls, analytics, or telemetry. (The only desktop-service call in the app opens your local export folder in Windows Explorer via `file://` when you click **Open folder** after exporting.)
+- **Verification caveat:** Offline isolation has been verified statically across the codebase, dependencies, and packaging scripts rather than with a live OS packet-capture harness.
 
 ---
 
