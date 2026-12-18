@@ -1133,13 +1133,15 @@ class Database:
         """
         Completely delete a person from the database.
 
-        - Unassigns all faces that belonged to this person (sets person_id = NULL).
+        - Unassigns all faces that belonged to this person (sets person_id = NULL)
+          and marks assign_source = 'user' so future re-scans do not automatically
+          re-cluster those faces back into a new person card.
         - Deletes the person record from persons table.
         """
         self._conn.execute(
             """
             UPDATE faces
-            SET person_id = NULL, assign_source = 'auto', assign_conf = 0.0
+            SET person_id = NULL, assign_source = 'user', assign_conf = NULL
             WHERE person_id = ?
             """,
             (person_id,),
@@ -1399,6 +1401,16 @@ class Database:
             (person_id,),
         ).fetchall()
 
+    def get_person_face_ids_map(self) -> dict[int, set[int]]:
+        """Return {person_id: {face_id, ...}} for all assigned real faces in one query."""
+        rows = self._conn.execute(
+            "SELECT person_id, id FROM faces WHERE person_id IS NOT NULL AND det_score > 0"
+        ).fetchall()
+        out: dict[int, set[int]] = {}
+        for r in rows:
+            out.setdefault(int(r["person_id"]), set()).add(int(r["id"]))
+        return out
+
     def delete_persons_except(self, keep_person_ids) -> None:
         self._conn.execute(
             f"DELETE FROM persons WHERE id NOT IN ({self._id_list(keep_person_ids)})"
@@ -1493,6 +1505,8 @@ class Database:
                 WHERE i.status = 'processed' AND f.id IS NULL
                 """
             ),
+            "needs_embedding": self.count_faces_needing_embedding(),
+            "needs_clustering": 1 if self.get_meta("needs_clustering") == "1" else 0,
         }
 
     # ------------------------------------------------------------------

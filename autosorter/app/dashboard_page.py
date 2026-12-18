@@ -546,12 +546,15 @@ class DashboardPage(QWidget):
         total = state.get("total", 0)
         processed = state.get("processed", 0)
         faces = state.get("faces", 0)
-        persons = state.get("persons", 0)
+        persons = state.get("visible_persons", state.get("persons", 0))
 
+        # Unassigned faces after clustering are normal (Unassigned Faces album) and do NOT
+        # mean the scan is paused. Only incomplete pipeline stages count as unfinished work.
         has_work = (
             state.get("pending", 0) > 0
             or state.get("needs_detection", 0) > 0
-            or state.get("unassigned", 0) > 0
+            or state.get("needs_embedding", 0) > 0
+            or state.get("needs_clustering", 0) > 0
         )
 
         if self._is_scanning:
@@ -602,7 +605,12 @@ class DashboardPage(QWidget):
             with Database(data_folder / "library.db") as db:
                 all_images = db.get_all_images_with_thumbs()
                 all_persons = db.get_all_persons()
-                visible_persons, _hidden = store.filter_visible_persons(all_persons)
+                face_ids_map = (
+                    db.get_person_face_ids_map() if store.list_hidden_people() else None
+                )
+                visible_persons, _hidden = store.filter_visible_persons(
+                    all_persons, face_ids_map
+                )
 
                 for p in visible_persons[:16]:
                     thumb = None

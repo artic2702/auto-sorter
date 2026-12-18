@@ -232,3 +232,72 @@ def test_home_recent_grid_hover_and_click_activate_photo():
 
     assert errors == [], f"event handler raised: {errors!r}"
     assert len(activated) == 1 and activated[0]["id"] == 1
+
+
+def test_dashboard_completed_scan_with_unassigned_faces_shows_rescan(tmp_path):
+    """Regression: leftover unassigned singleton faces after clustering must not lock Home in 'Resume'."""
+    app = QApplication.instance() or QApplication([])
+    photos = tmp_path / "concert"
+    data_dir = photos / ".autosorter"
+    thumbs = data_dir / "thumbs"
+    thumbs.mkdir(parents=True)
+    t_path = thumbs / "t0.jpg"
+    Image.new("RGB", (120, 90), (80, 120, 200)).save(t_path)
+
+    with Database(data_dir / "library.db") as db:
+        img1 = db.upsert_image(
+            str(photos / "p1.jpg"), 100, 1.0, sha256="s1", thumb_path=str(t_path), status="processed"
+        )
+        fid1 = db.insert_face(img1, 10, 10, 40, 40, 0.95, landmarks="[]", quality=0.9, thumb_path=str(t_path))
+        db.update_embedding(fid1, b"\x01" * 512)
+        pid = db.insert_person("Alex", b"\x01" * 512, face_count=1, cover_face_id=fid1)
+        db.assign_face_to_person(fid1, pid)
+
+        # Second photo has an embedded singleton face intentionally left unassigned by clustering
+        img2 = db.upsert_image(
+            str(photos / "p2.jpg"), 100, 2.0, sha256="s2", thumb_path=str(t_path), status="processed"
+        )
+        fid2 = db.insert_face(img2, 12, 12, 42, 42, 0.91, landmarks="[]", quality=0.8, thumb_path=str(t_path))
+        db.update_embedding(fid2, b"\x02" * 512)
+
+        # Third photo has no faces (marked with sentinel)
+        img3 = db.upsert_image(
+            str(photos / "p3.jpg"), 100, 3.0, sha256="s3", thumb_path=str(t_path), status="processed"
+        )
+        db.mark_no_faces(img3)
+
+        state = db.get_pipeline_state()
+        assert state["unassigned"] == 1
+        assert state["pending"] == 0
+        assert state["needs_detection"] == 0
+        assert state["needs_embedding"] == 0
+        assert state["needs_clustering"] == 0
+
+    win = MainWindow()
+    win.resize(1100, 720)
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos)):
+        win._pick_photo_folder()
+    app.processEvents()
+
+    home = win._pages["home"]
+    assert home._primary_btn.text() == "Re-scan"
+    assert home._summary_label.text() == "3 photos \u00b7 2 faces \u00b7 1 person"
+
+    # If new embeddings were written and clustering hasn't finished yet, Home shows Resume
+    with Database(data_dir / "library.db") as db:
+        db.set_meta("needs_clustering", "1")
+    win._update_library_summary()
+    app.processEvents()
+    assert home._primary_btn.text() == "Resume"
+    assert home._summary_label.text().startswith("Paused - ")
+
+    # Once clustering completes and clears the flag, Home returns to Re-scan
+    with Database(data_dir / "library.db") as db:
+        db.set_meta("needs_clustering", "0")
+    win._update_library_summary()
+    app.processEvents()
+    assert home._primary_btn.text() == "Re-scan"
+
+    win.close()
+    app.processEvents()

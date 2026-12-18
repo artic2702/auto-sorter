@@ -565,7 +565,7 @@ def recheck_unassigned_faces(
 
         with db.transaction():
             for face in unknown_faces:
-                if not face["embedding"]:
+                if not face["embedding"] or face["assign_source"] == "user":
                     continue
                 emb = FaceRecognizer.bytes_to_embedding(face["embedding"])
                 img_id = int(face["image_id"])
@@ -966,6 +966,7 @@ class PersonDetailPanel(QWidget):
     changed = Signal()
     back_requested = Signal()
     merged = Signal(str, object)
+    delete_requested = Signal(int, str)
 
     def __init__(
         self,
@@ -1047,6 +1048,11 @@ class PersonDetailPanel(QWidget):
         self._recheck_btn.setToolTip("Find misplaced photos in this person's album")
         self._recheck_btn.clicked.connect(self._on_recheck_clicked)
         header.addWidget(self._recheck_btn)
+
+        self._delete_btn = QPushButton("Delete")
+        self._delete_btn.setToolTip("Delete this person or permanently remove non-face detections")
+        self._delete_btn.clicked.connect(self._on_delete_person_clicked)
+        header.addWidget(self._delete_btn)
 
         self._export_btn = QPushButton("Export")
         self._export_btn.setProperty("variant", "primary")
@@ -1472,6 +1478,11 @@ class PersonDetailPanel(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "Export Error", str(e))
 
+    def _on_delete_person_clicked(self) -> None:
+        if self._person is None:
+            return
+        self.delete_requested.emit(int(self._person["id"]), str(self._person["display_name"]))
+
 
 # ======================================================================
 # Borderless Person Card for People Grid
@@ -1777,6 +1788,7 @@ class PeoplePanel(QWidget):
         self._detail_view.back_requested.connect(self._show_grid_view)
         self._detail_view.changed.connect(self._on_detail_changed)
         self._detail_view.merged.connect(self._show_merge_toast)
+        self._detail_view.delete_requested.connect(self._on_delete_requested)
         self._stack.addWidget(self._detail_view)
 
     def set_data_folder(self, data_folder: Optional[Path]) -> None:
@@ -1851,12 +1863,11 @@ class PeoplePanel(QWidget):
         try:
             with Database(self._data_folder / "library.db") as db:
                 all_persons = db.get_all_persons()
-                face_ids_map: Dict[int, set] = {}
-                if store is not None and store.list_hidden_people():
-                    for p in all_persons:
-                        face_ids_map[p["id"]] = {
-                            f["id"] for f in db.get_faces_for_person(p["id"])
-                        }
+                face_ids_map: Dict[int, set] = (
+                    db.get_person_face_ids_map()
+                    if store is not None and store.list_hidden_people()
+                    else {}
+                )
 
                 if store is not None:
                     visible_persons, hidden_cnt = store.filter_visible_persons(
@@ -2011,17 +2022,54 @@ class PeoplePanel(QWidget):
     def _on_delete_requested(self, person_id: int, display_name: str) -> None:
         if self._data_folder is None:
             return
-        reply = QMessageBox.question(
-            self,
-            "Delete Person",
-            f"Delete \"{display_name}\" and unassign all their photos?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Delete Person")
+        box.setText(f"How would you like to delete \"{display_name}\"?")
+        box.setInformativeText(
+            "• Remove detections permanently — best for non-faces (pets, objects) or people you "
+            "never want grouped again. Original photo files are never modified.\n"
+            "• Unassign faces only — deletes this person card and leaves its faces in Unassigned Faces."
         )
-        if reply == QMessageBox.StandardButton.Yes:
+        remove_btn = box.addButton(
+            "Remove detections permanently", QMessageBox.ButtonRole.AcceptRole
+        )
+        unassign_btn = box.addButton(
+            "Unassign faces only", QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(remove_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == cancel_btn or clicked is None:
+            return
+
+        if clicked == remove_btn:
+            with Database(self._data_folder / "library.db") as db:
+                fids = [int(f["id"]) for f in db.get_faces_for_person(person_id)]
+            if fids:
+                bulk_delete_faces(self._data_folder, fids)
+            with Database(self._data_folder / "library.db") as db:
+                if db.get_person_by_id(person_id) is not None:
+                    db.delete_person(person_id)
+            toast_msg = f"Permanently removed \"{display_name}\"."
+        elif clicked == unassign_btn:
             with Database(self._data_folder / "library.db") as db:
                 db.delete_person(person_id)
-            self.load_persons()
-            if self._mw:
-                self._mw._update_library_summary()
-                self._mw.show_toast(f"Deleted \"{display_name}\".")
+            toast_msg = f"Deleted \"{display_name}\" (faces moved to Unassigned)."
+        else:
+            return
+
+        if self._mw is not None:
+            self._mw.collections_store.unhide_person(person_id)
+        if (
+            self._stack.currentWidget() is self._detail_view
+            and self._detail_view._person is not None
+            and int(self._detail_view._person["id"]) == int(person_id)
+        ):
+            self._detail_view.clear()
+            self._show_grid_view()
+        self.load_persons()
+        if self._mw:
+            self._mw._update_library_summary()
+            self._mw.show_toast(toast_msg)

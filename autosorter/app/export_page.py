@@ -290,6 +290,7 @@ class ExportPage(QWidget):
             return
 
         persons: list = []
+        face_ids_map = None
         img_count = 0
         try:
             from autosorter.core.db import Database
@@ -297,6 +298,8 @@ class ExportPage(QWidget):
             with Database(data_folder / "library.db") as db:
                 img_count = len(db.get_all_images_with_thumbs())
                 persons = db.get_all_persons()
+                if self._mw.collections_store.list_hidden_people():
+                    face_ids_map = db.get_person_face_ids_map()
         except Exception:
             log.exception("Failed loading Export page data")
 
@@ -313,7 +316,9 @@ class ExportPage(QWidget):
         self._footer.setVisible(True)
         self._header.set_count(f"{_photos_phrase(img_count)} available")
 
-        visible_persons, _ = self._mw.collections_store.filter_visible_persons(persons)
+        visible_persons, _ = self._mw.collections_store.filter_visible_persons(
+            persons, face_ids_map
+        )
         labels = person_label_map(visible_persons)
         self._people_list.blockSignals(True)
         self._people_list.clear()

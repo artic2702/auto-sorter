@@ -558,8 +558,15 @@ class MainWindow(QMainWindow):
                 from autosorter.core.db import Database
 
                 with Database(db_path) as db:
+                    face_ids_map = (
+                        db.get_person_face_ids_map()
+                        if self._collections.list_hidden_people()
+                        else {}
+                    )
                     for p in db.get_all_persons():
-                        if self._collections.is_person_hidden(p["id"]):
+                        if self._collections.is_person_hidden(
+                            p["id"], face_ids_map.get(p["id"])
+                        ):
                             continue
                         if query in p["display_name"].lower():
                             matches_people.append(p)
@@ -719,7 +726,14 @@ class MainWindow(QMainWindow):
                 state = db.get_pipeline_state()
                 all_images = db.get_all_images_with_thumbs()
                 all_persons = db.get_all_persons()
-                visible_persons, _hidden = self._collections.filter_visible_persons(all_persons)
+                face_ids_map = (
+                    db.get_person_face_ids_map()
+                    if self._collections.list_hidden_people()
+                    else None
+                )
+                visible_persons, _hidden = self._collections.filter_visible_persons(
+                    all_persons, face_ids_map
+                )
 
                 smart_count = 0
                 if db.get_group_photos():
@@ -731,6 +745,7 @@ class MainWindow(QMainWindow):
                 album_count = smart_count + len(self._collections.list_albums())
                 fav_count = self._collections.favorite_count(all_images)
 
+            state["visible_persons"] = len(visible_persons)
             self._library_state = state
             self._update_sidebar_counts(
                 {
@@ -980,7 +995,14 @@ class MainWindow(QMainWindow):
                 state = db.get_pipeline_state()
                 all_images = db.get_all_images_with_thumbs()
                 all_persons = db.get_all_persons()
-                visible_persons, _ = self._collections.filter_visible_persons(all_persons)
+                face_ids_map = (
+                    db.get_person_face_ids_map()
+                    if self._collections.list_hidden_people()
+                    else None
+                )
+                visible_persons, _ = self._collections.filter_visible_persons(
+                    all_persons, face_ids_map
+                )
                 smart_count = (
                     (1 if db.get_group_photos() else 0)
                     + (1 if db.get_unknown_faces() else 0)
@@ -989,6 +1011,7 @@ class MainWindow(QMainWindow):
                 album_count = smart_count + len(self._collections.list_albums())
                 fav_count = self._collections.favorite_count(all_images)
 
+            state["visible_persons"] = len(visible_persons)
             self._library_state = state
             self._update_sidebar_counts(
                 {

@@ -193,3 +193,62 @@ def test_two_new_clusters_sharing_photos_do_not_both_join_one_protected_person(l
     # Exactly one of the two look-alike clusters joined Mom; the other became its own person.
     joined = sum(1 for fx, fy in shared_faces for f in (fx, fy) if lib.person_of(f) == mom)
     assert joined == 6
+
+
+def test_deleted_person_faces_do_not_recluster_on_rescan(tmp_path: Path):
+    """Regression: deleting a person must lock its faces as user-unassigned so Re-scan never recreates it."""
+    from autosorter.app.people_panel import recheck_unassigned_faces
+
+    data_dir = tmp_path / ".autosorter"
+    data_dir.mkdir(parents=True)
+    lb = Lib(data_dir)
+    # Lib writes t.db; also test against library.db for recheck_unassigned_faces
+    lb.db.close()
+
+    db_path = data_dir / "library.db"
+    db = Database(db_path)
+    rng = np.random.default_rng(11)
+    base_a = rng.normal(size=128)
+    base_b = rng.normal(size=128)
+
+    a_faces = []
+    b_faces = []
+    for i in range(6):
+        va = (base_a + rng.normal(0, 0.02, 128)).astype(np.float32)
+        va /= np.linalg.norm(va)
+        iid_a = db.upsert_image(f"/a_{i}.jpg", 1, 1.0, status="processed")
+        fid_a = db.insert_face(iid_a, 0, 0, 50, 50, 0.99, quality=0.9)
+        db.update_embedding(fid_a, va.tobytes())
+        a_faces.append(fid_a)
+
+        vb = (base_b + rng.normal(0, 0.02, 128)).astype(np.float32)
+        vb /= np.linalg.norm(vb)
+        iid_b = db.upsert_image(f"/b_{i}.jpg", 1, 1.0, status="processed")
+        fid_b = db.insert_face(iid_b, 0, 0, 50, 50, 0.99, quality=0.9)
+        db.update_embedding(fid_b, vb.tobytes())
+        b_faces.append(fid_b)
+
+    run_graph_clustering(db)
+    assert db.count_persons() == 2
+
+    unwanted_pid = db.get_face_by_id(a_faces[0])["person_id"]
+    kept_pid = db.get_face_by_id(b_faces[0])["person_id"]
+    assert unwanted_pid is not None and kept_pid is not None
+
+    # User deletes the unwanted person card
+    db.delete_person(unwanted_pid)
+    for fid in a_faces:
+        row = db.get_face_by_id(fid)
+        assert row["person_id"] is None
+        assert row["assign_source"] == "user"
+
+    # Subsequent Re-scan / graph clustering must NOT recreate the deleted person
+    run_graph_clustering(db)
+    assert db.count_persons() == 1
+    for fid in a_faces:
+        assert db.get_face_by_id(fid)["person_id"] is None
+    db.close()
+
+    # Even if another person has a similar centroid, Recheck in Unassigned Faces must skip user-unassigned faces
+    moved = recheck_unassigned_faces(data_dir, min_sim=-1.0, strong_sim=-1.0, min_top_k=-1.0)
+    assert moved == {}

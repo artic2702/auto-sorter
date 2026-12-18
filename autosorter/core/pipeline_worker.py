@@ -393,6 +393,8 @@ class PipelineWorker(QThread):
 
         summary["faces_detected"] += total_faces
         summary["faces_embedded"] += total_embedded
+        if total_embedded > 0:
+            db.set_meta("needs_clustering", "1")
 
     def _rescore_legacy_doc_scores(self, db: Database) -> bool:
         """One-time fix: doc scores computed before v2 used face_count=0 for every image.
@@ -452,6 +454,7 @@ class PipelineWorker(QThread):
                 emb_bytes = FaceRecognizer.embedding_to_bytes(embedding)
                 db.update_embedding(face_row["id"], emb_bytes)
                 summary["faces_embedded"] += 1
+                db.set_meta("needs_clustering", "1")
 
             done += 1
             self.progress.emit(
@@ -475,6 +478,7 @@ class PipelineWorker(QThread):
         total = db.count_unassigned_faces()
         if total == 0:
             # Nothing to cluster — just report existing state
+            db.set_meta("needs_clustering", "0")
             summary["persons_found"] = db.count_persons()
             return
 
@@ -483,6 +487,7 @@ class PipelineWorker(QThread):
 
         from autosorter.core.graph_cluster import run_graph_clustering, GraphClusterConfig
         report = run_graph_clustering(db, config=GraphClusterConfig(), dry_run=False)
+        db.set_meta("needs_clustering", "0")
 
         summary["faces_assigned"] = report.total_faces - report.unknown_count
         summary["persons_found"] = db.count_persons()

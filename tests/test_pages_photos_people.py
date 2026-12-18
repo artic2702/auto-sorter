@@ -267,3 +267,184 @@ def test_person_detail_multi_select_shift_and_unassign(tmp_path):
 
     win.close()
     app.processEvents()
+
+
+def test_delete_person_permanent_and_unassign_modes_survive_rescan(tmp_path):
+    """Deleting a person (either removing detections permanently or unassigning) must survive Re-scan."""
+    import numpy as np
+
+    from autosorter.core.graph_cluster import run_graph_clustering
+
+    app = QApplication.instance() or QApplication([])
+    photos_dir = tmp_path / "Concert"
+    data_dir = photos_dir / ".autosorter"
+    thumbs = data_dir / "thumbs"
+    thumbs.mkdir(parents=True)
+    t_path = thumbs / "t0.jpg"
+    Image.new("RGB", (140, 140), (70, 100, 140)).save(t_path)
+
+    rng = np.random.default_rng(42)
+    pet_base = rng.normal(size=128)
+    unwanted_base = rng.normal(size=128)
+    friend_base = rng.normal(size=128)
+
+    photo_paths = []
+    with Database(data_dir / "library.db") as db:
+        for label, base in (("pet", pet_base), ("unwanted", unwanted_base), ("friend", friend_base)):
+            for i in range(4):
+                p = photos_dir / f"{label}_{i}.jpg"
+                Image.new("RGB", (160, 160), (90, 90, 90)).save(p)
+                photo_paths.append(p)
+                iid = db.upsert_image(
+                    str(p), p.stat().st_size, 100.0 + i,
+                    sha256=f"{label}_{i}", thumb_path=str(t_path), status="processed",
+                )
+                v = (base + rng.normal(0, 0.01, 128)).astype(np.float32)
+                v /= np.linalg.norm(v)
+                fid = db.insert_face(iid, 10, 10, 50, 50, 0.95, landmarks="[]", quality=0.9, thumb_path=str(t_path))
+                db.update_embedding(fid, v.tobytes())
+        run_graph_clustering(db)
+        assert db.count_persons() == 3
+
+        persons = db.get_all_persons()
+        pet_pid = persons[0]["id"]
+        unwanted_pid = persons[1]["id"]
+
+    win = MainWindow()
+    win.resize(1080, 720)
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    win.navigate_to("people")
+    app.processEvents()
+    people_page = win._pages["people"]
+    assert len(people_page._cards) == 3
+
+    # 1. Open pet_pid in detail view and click Delete -> "Remove detections permanently" (AcceptRole default)
+    people_page.open_person(pet_pid)
+    app.processEvents()
+    assert people_page._stack.currentWidget() is people_page._detail_view
+
+    def _click_accept_button(box_self):
+        box_self._test_clicked = box_self.defaultButton()
+        return 0
+
+    with (
+        patch("PySide6.QtWidgets.QMessageBox.exec", _click_accept_button),
+        patch("PySide6.QtWidgets.QMessageBox.clickedButton", lambda box_self: box_self._test_clicked),
+    ):
+        people_page._detail_view._delete_btn.click()
+    app.processEvents()
+
+    # Navigated back to grid, person & its detections removed, sentinels written, original files intact
+    assert people_page._stack.currentWidget() is not people_page._detail_view
+    assert len(people_page._cards) == 2
+    assert all(p.is_file() for p in photo_paths)
+
+    # 2. Delete unwanted_pid with "Unassign faces only" (DestructiveRole button)
+    def _click_unassign_button(box_self):
+        for btn in box_self.buttons():
+            if "Unassign" in btn.text():
+                box_self._test_clicked = btn
+                break
+        return 0
+
+    with (
+        patch("PySide6.QtWidgets.QMessageBox.exec", _click_unassign_button),
+        patch("PySide6.QtWidgets.QMessageBox.clickedButton", lambda box_self: box_self._test_clicked),
+    ):
+        people_page._on_delete_requested(unwanted_pid, "Name this person")
+    app.processEvents()
+    assert len(people_page._cards) == 1
+
+    # 3. Re-run clustering (simulating Re-scan): neither deleted person reappears, and no image needs re-detection
+    with Database(data_dir / "library.db") as db:
+        assert db.get_pipeline_state()["needs_detection"] == 0
+        run_graph_clustering(db)
+        assert db.count_persons() == 1
+
+    people_page.load_persons()
+    win._update_library_summary()
+    app.processEvents()
+    assert len(people_page._cards) == 1
+    assert win._pages["home"]._primary_btn.text() == "Re-scan"
+
+    win.close()
+    app.processEvents()
+
+
+def test_hidden_unnamed_person_stays_hidden_across_home_sidebar_and_export_after_rescan(tmp_path):
+    """Hiding an unnamed person must survive Re-scan across Home, sidebar counts, search, and Export."""
+    import numpy as np
+
+    from autosorter.core.graph_cluster import run_graph_clustering
+
+    app = QApplication.instance() or QApplication([])
+    photos_dir = tmp_path / "Party"
+    data_dir = photos_dir / ".autosorter"
+    thumbs = data_dir / "thumbs"
+    thumbs.mkdir(parents=True)
+    t_path = thumbs / "t0.jpg"
+    Image.new("RGB", (140, 140), (70, 100, 140)).save(t_path)
+
+    rng = np.random.default_rng(99)
+    b1 = rng.normal(size=128)
+    b2 = rng.normal(size=128)
+
+    with Database(data_dir / "library.db") as db:
+        for idx, base in enumerate((b1, b2)):
+            for i in range(4):
+                iid = db.upsert_image(
+                    str(photos_dir / f"p_{idx}_{i}.jpg"), 500, 10.0 + i,
+                    sha256=f"h_{idx}_{i}", thumb_path=str(t_path), status="processed",
+                )
+                v = (base + rng.normal(0, 0.01, 128)).astype(np.float32)
+                v /= np.linalg.norm(v)
+                fid = db.insert_face(iid, 10, 10, 50, 50, 0.95, landmarks="[]", quality=0.9, thumb_path=str(t_path))
+                db.update_embedding(fid, v.tobytes())
+        run_graph_clustering(db)
+        persons = db.get_all_persons()
+        assert len(persons) == 2
+        hidden_orig_pid = persons[0]["id"]
+        named_pid = persons[1]["id"]
+        db.rename_person(named_pid, "Alex")
+
+    win = MainWindow()
+    win.resize(1100, 720)
+    win.show()
+    with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(photos_dir)):
+        win._pick_photo_folder()
+    win.navigate_to("people")
+    app.processEvents()
+
+    # Hide the unnamed person (name_is_user_set == 0)
+    people_page = win._pages["people"]
+    people_page._on_hide_requested(hidden_orig_pid, "Name this person")
+    app.processEvents()
+    assert len(people_page._cards) == 1
+
+    # Simulate Re-scan: run_graph_clustering replaces unprotected unnamed persons with new person_ids
+    with Database(data_dir / "library.db") as db:
+        run_graph_clustering(db)
+        new_ids = {p["id"] for p in db.get_all_persons()}
+        assert len(new_ids) == 2
+        assert hidden_orig_pid not in new_ids
+
+    # Refresh all surfaces: hidden unnamed person must remain hidden everywhere
+    win._update_library_summary()
+    people_page.load_persons()
+    assert len(people_page._cards) == 1
+
+    win.navigate_to("export")
+    app.processEvents()
+    export_page = win._pages["export"]
+    assert export_page._people_list.count() == 1
+
+    win.navigate_to("home")
+    app.processEvents()
+    home = win._pages["home"]
+    assert len(home._person_chips) == 1
+    assert win._nav_rows["people"]._count_lbl.text() == "1"
+
+    win.close()
+    app.processEvents()

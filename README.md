@@ -83,8 +83,8 @@ This builds a self-contained onedir bundle in `dist/AutoSorter/` (`AutoSorter.ex
 1. Launch Auto-Sorter and click **Choose photo folder** on the **Home** screen (or click **Change** anytime later to switch libraries).
 2. Click **Scan** to start indexing your folder and its subfolders.
    - Live progress, current stage, percentage, and estimated time remaining appear on **Home** and in the sidebar footer while you browse other views.
-   - Click **Cancel** (or close the window) at any time to pause safely — clicking **Scan** later resumes from where it stopped.
-   - Whenever you add new photos or reorganize subfolders, click **Scan** again to index only what changed.
+   - Click **Cancel** (or close the window) at any time to pause safely — clicking **Resume** later continues from where it stopped.
+   - Whenever you add new photos or reorganize subfolders, click **Re-scan** to index only what changed.
 
 ### 2. Name, Merge & Refine People (`People`)
 1. Open **People** in the left sidebar to see discovered person cards sorted by photo count.
@@ -94,7 +94,9 @@ This builds a self-contained onedir bundle in `dist/AutoSorter/` (`AutoSorter.ex
    - Click **Check misplaced** to highlight low-confidence outlier faces for review.
    - Right-click any face for **View full photo**, **Move to new person...**, **Move to existing person...**, **Set as cover photo**, **Not this person** (returns the face to Unassigned), or **Remove face permanently...** (deletes a false non-face box without modifying the photo).
    - For bulk edits, click **Select** to pick multiple faces and use the bottom action bar (**Select all**, **Not this person**, **Remove**, **Shift to person...**, **Clear**).
-5. **Hide background people:** Right-click a card → **Hide person** (or click the hide icon on hover) to hide passersby from your main grid. Restore hidden people anytime under **Settings → Hidden people → Restore**.
+5. **Hide or remove unwanted cards:**
+   - **Hide person:** Right-click a card → **Hide person** (or click the hide icon on hover) to hide passersby from your main grid and **Home**. Restore hidden people anytime under **Settings → Hidden people → Restore**.
+   - **Delete person:** Right-click a card → **Delete person** (or open the card and click **Delete**) to either **Remove detections permanently** (ideal for pets, objects, or people you never want re-detected or re-grouped on future re-scans — original photo files on disk are never touched) or **Unassign faces only** (removes the person card and locks those faces in Unassigned so re-scans do not recreate the card).
 
 ### 3. Browse Photos, Favorites & Albums (`Photos`, `Favorites`, `Albums`)
 - **All Photos & Favorites:** Open **Photos** (or **Favorites**) to scroll your library. Hover any thumbnail and click the **heart** icon to favorite or unfavorite it. Click **Select** to multi-select photos and **Favorite** / **Unfavorite**, **Add to album**, or **Export** copies to a folder.
