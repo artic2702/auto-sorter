@@ -669,9 +669,15 @@ def run_graph_clustering(
         return report
 
     # Step 11: Atomic SQLite Transactional Commit
-    with db.transaction():
+    with db.transaction(immediate=True):
+        # The user can rename people and move faces while the steps above are running. Re-read
+        # what is protected now that we hold the write lock, and leave those faces alone.
+        protected_pids = db.get_protected_person_ids()
+        free_faces = db.get_clusterable_face_ids() - db.get_locked_face_ids(protected_pids)
+        is_free = [int(fid) in free_faces for fid in face_ids]
+
         db.delete_persons_except(protected_pids)
-        db.reset_faces_to_auto(face_ids.tolist())
+        db.reset_faces_to_auto([fid for fid, free in zip(face_ids.tolist(), is_free) if free])
 
         prot = {}
         for pid in protected_pids:
@@ -683,6 +689,9 @@ def run_graph_clustering(
         touched = set()
 
         for _pid_idx, members in final_person_to_faces.items():
+            members = [i for i in members if is_free[i]]
+            if not members:
+                continue
             member_face_ids = face_ids[members].tolist()
             c_embs = embeddings[members]
             centroid = c_embs.mean(axis=0)
@@ -716,6 +725,8 @@ def run_graph_clustering(
         for idx in unknown_indices:
             if not prot:
                 break
+            if not is_free[idx]:
+                continue
             img = int(image_ids[idx])
             sims = sorted(
                 ((float(embeddings[idx] @ pc), pid) for pid, (pc, pimgs) in prot.items()

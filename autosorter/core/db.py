@@ -303,8 +303,11 @@ class Database:
             self._conn.commit()
 
     @contextlib.contextmanager
-    def transaction(self):
+    def transaction(self, immediate: bool = False):
         """All-or-nothing block; nestable. Commits at the outermost exit, rolls back on any exception.
+
+        immediate=True takes the write lock up front, so everything read inside the block is
+        guaranteed to still be true when the block writes.
 
         Never call db._conn.commit() inside a transaction() block. A transaction must be used
         from one thread at a time (each thread uses its own Database instance).
@@ -318,6 +321,8 @@ class Database:
             return
         self._tx_depth = 1
         try:
+            if immediate and not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
             yield self
         except BaseException:
             self._conn.rollback()
@@ -1420,6 +1425,13 @@ class Database:
             ORDER BY id ASC
             """
         ).fetchall()
+
+    def get_clusterable_face_ids(self) -> set:
+        """Ids of all real faces that have an embedding."""
+        rows = self._conn.execute(
+            "SELECT id FROM faces WHERE embedding IS NOT NULL AND det_score > 0"
+        ).fetchall()
+        return {r["id"] for r in rows}
 
     def get_person_face_embeddings(self, person_id: int) -> list:
         """(image_id, embedding) rows for a person's real faces."""
