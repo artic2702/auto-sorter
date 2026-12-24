@@ -24,9 +24,10 @@ This is critical because our UI thread reads from the DB while the scanner write
 
 import contextlib
 from enum import Enum
+import os
 import sqlite3
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 import numpy as np
 
@@ -1252,7 +1253,7 @@ class Database:
     # M6: Resume & Incremental Scan
     # ------------------------------------------------------------------
 
-    def mark_missing_images(self, known_paths: set) -> int:
+    def mark_missing_images(self, known_paths: set, unreadable_dirs: Iterable[str] = ()) -> int:
         """
         Mark images whose paths are no longer on disk as status='missing'.
 
@@ -1266,6 +1267,8 @@ class Database:
 
         Args:
             known_paths: Set of all file paths currently on disk (as strings).
+            unreadable_dirs: Folders the scan could not list. Photos below them are left alone:
+                         "could not look" is not the same as "deleted".
 
         Returns:
             Number of images marked as missing.
@@ -1274,10 +1277,15 @@ class Database:
             "SELECT id, path FROM images WHERE status != 'missing'"
         )
         rows = cursor.fetchall()
+        unreadable = tuple(
+            os.path.join(os.path.normcase(os.path.abspath(d)), "") for d in unreadable_dirs
+        )
 
         missing_count = 0
         for row in rows:
             if row["path"] not in known_paths:
+                if unreadable and os.path.normcase(row["path"]).startswith(unreadable):
+                    continue
                 self._conn.execute(
                     "UPDATE images SET status = 'missing' WHERE id = ?",
                     (row["id"],),

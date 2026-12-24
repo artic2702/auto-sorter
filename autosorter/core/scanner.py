@@ -39,6 +39,7 @@ class ScanResult(NamedTuple):
     skipped: int  # files already in DB and unchanged
     errors: int   # files that caused problems (permissions, etc.)
     discovered_paths: set  # all image paths found on disk (for missing detection)
+    unreadable_dirs: tuple = ()  # folders that could not be listed (their photos are unknown)
 
 
 # The set of file extensions we consider "photos".
@@ -148,6 +149,7 @@ def scan_folder(
     skipped = 0
     errors = 0
     discovered_paths: set = set()  # Track all image paths found on disk (M6)
+    unreadable_dirs: list = []
 
     # We use a manual stack instead of os.walk() for two reasons:
     # 1. We can check cancel_check between directories
@@ -170,12 +172,14 @@ def scan_folder(
             entries = list(os.scandir(current_dir))
         except PermissionError:
             # Some folders (like System Volume Information) are locked.
-            # We skip them silently instead of crashing.
+            # We skip them instead of crashing, and report them to the caller.
             errors += 1
+            unreadable_dirs.append(str(current_dir))
             continue
         except OSError:
             # Other OS errors (network drives disconnected, etc.)
             errors += 1
+            unreadable_dirs.append(str(current_dir))
             continue
 
         for entry in entries:
@@ -231,4 +235,5 @@ def scan_folder(
     return ScanResult(
         found=found, new=new, skipped=skipped, errors=errors,
         discovered_paths=discovered_paths,
+        unreadable_dirs=tuple(unreadable_dirs),
     )

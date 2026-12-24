@@ -792,6 +792,15 @@ class MainWindow(QMainWindow):
     def _start_pipeline(self) -> None:
         if self._photo_folder is None or self._data_folder is None or self._pipeline_running:
             return
+        # Checked here too (not only in the worker) because setup_logging below would otherwise
+        # create an empty .autosorter folder where the missing photo folder used to be.
+        if not self._photo_folder.is_dir():
+            self.show_toast(
+                "The photo folder can't be opened. Check that the drive is connected.",
+                kind="error",
+                duration_ms=6000,
+            )
+            return
         from autosorter.core.pipeline_worker import PipelineWorker
 
         # A previous worker may still be winding down (e.g. it emitted its result signal

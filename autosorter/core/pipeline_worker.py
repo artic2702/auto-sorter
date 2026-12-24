@@ -77,6 +77,15 @@ _MEMORY_CHECK_INTERVAL = 10
 _MEMORY_BACKPRESSURE_SLEEP = 0.5
 
 
+_FOLDER_UNAVAILABLE = (
+    "the photo folder can't be opened. Check that the drive is connected, then scan again."
+)
+
+
+class PhotoFolderUnavailableError(Exception):
+    """The photo folder itself cannot be read, so a scan would learn nothing about its photos."""
+
+
 class PipelineWorker(QThread):
     """
     Background thread that runs the full scan→detect→embed→cluster pipeline.
@@ -143,6 +152,10 @@ class PipelineWorker(QThread):
         """
         db: Optional[Database] = None
         try:
+            # Check before opening the database: by default it lives inside the photo folder, and
+            # opening it would create an empty library where the real one used to be.
+            if not self._photo_folder.is_dir():
+                raise PhotoFolderUnavailableError(_FOLDER_UNAVAILABLE)
             db = Database(self._data_folder / "library.db")
 
             summary = {
@@ -198,6 +211,9 @@ class PipelineWorker(QThread):
             summary["cancelled"] = self._cancel
             self.pipeline_finished.emit(summary)
 
+        except PhotoFolderUnavailableError as e:
+            log.warning("Scan stopped, photo folder unavailable: %s", self._photo_folder)
+            self.error.emit(str(e))
         except Exception as e:
             log.exception("Pipeline execution failed")
             self.error.emit(f"Pipeline failed: {e}")
@@ -226,6 +242,8 @@ class PipelineWorker(QThread):
             ),
             cancel_check=lambda: self._cancel,
         )
+        if str(self._photo_folder) in scan_result.unreadable_dirs:
+            raise PhotoFolderUnavailableError(_FOLDER_UNAVAILABLE)
 
         summary["files_found"] = scan_result.found
         summary["files_new"] = scan_result.new
@@ -238,7 +256,9 @@ class PipelineWorker(QThread):
         # Phase 1b: Mark missing files (deleted from disk since last scan), and bring back
         # files that were missing but are on disk again
         db.restore_found_images(scan_result.discovered_paths)
-        missing_count = db.mark_missing_images(scan_result.discovered_paths)
+        missing_count = db.mark_missing_images(
+            scan_result.discovered_paths, scan_result.unreadable_dirs
+        )
         summary["files_missing"] = missing_count
 
         if self._cancel:
