@@ -125,3 +125,13 @@ def test_scan_folder_reports_unreadable_root(tmp_path):
     with Database(tmp_path / "t.db") as db:
         result = scan_folder(tmp_path / "nope", db)
     assert result.unreadable_dirs == (str(tmp_path / "nope"),)
+
+
+def test_own_thumbnails_are_not_scanned_as_photos(tmp_path):
+    photos = tmp_path / "photos"
+    data = photos / "my data"  # custom data folder inside the photo folder
+    _photo(photos / "a.jpg")
+    _photo(photos / "thumbs" / "mine.jpg", 1)  # the user's own folder of the same name still counts
+    for _ in range(3):
+        _scan_stage(photos, data)
+    assert set(_statuses(data)) == {"a.jpg", "mine.jpg"}

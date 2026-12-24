@@ -241,6 +241,7 @@ class PipelineWorker(QThread):
                 f, f, f"Discovering: {f} files ({n} new, {s} unchanged)"
             ),
             cancel_check=lambda: self._cancel,
+            skip_dirs=(self._data_folder / "thumbs", self._data_folder / "face_thumbs"),
         )
         if str(self._photo_folder) in scan_result.unreadable_dirs:
             raise PhotoFolderUnavailableError(_FOLDER_UNAVAILABLE)

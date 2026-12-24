@@ -23,7 +23,7 @@ For folders with 50,000+ files, this makes a noticeable difference.
 
 import os
 from pathlib import Path
-from typing import NamedTuple
+from typing import Iterable, NamedTuple
 
 from autosorter.core.db import Database
 
@@ -115,6 +115,7 @@ def scan_folder(
     *,
     progress_callback=None,
     cancel_check=None,
+    skip_dirs: Iterable[Path] = (),
 ) -> ScanResult:
     """
     Walk a folder tree, find all images, and register them in the database.
@@ -126,6 +127,8 @@ def scan_folder(
                           after each file. The UI uses this to update the counter.
         cancel_check:      Optional function that returns True if the user clicked
                           "Cancel". We check this regularly to stop scanning.
+        skip_dirs:         Folders never to descend into (our own thumbnail folders, which can
+                          sit inside the photo folder when the user chose a custom data folder).
 
     Returns:
         A ScanResult with counts of what happened.
@@ -150,6 +153,7 @@ def scan_folder(
     errors = 0
     discovered_paths: set = set()  # Track all image paths found on disk (M6)
     unreadable_dirs: list = []
+    skip = {os.path.normcase(os.path.abspath(d)) for d in skip_dirs}
 
     # We use a manual stack instead of os.walk() for two reasons:
     # 1. We can check cancel_check between directories
@@ -196,6 +200,8 @@ def scan_folder(
                 # both Windows and Linux, e.g., .autosorter, .git, .thumbnails)
                 if entry.name in SKIP_DIR_NAMES or entry.name.startswith("."):
                     continue  # Don't descend into this folder
+                if skip and os.path.normcase(os.path.abspath(entry.path)) in skip:
+                    continue
                 dirs_to_visit.append(entry.path)
 
             elif entry.is_file(follow_symlinks=False):
