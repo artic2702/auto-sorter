@@ -69,6 +69,7 @@ from autosorter.core.thumbnailer import (
     _read_image_safe,
     compute_sha256,
     generate_thumbnail,
+    is_same_picture,
     read_taken_at,
 )
 
@@ -304,12 +305,19 @@ class PipelineWorker(QThread):
                     )
                     continue
 
+            # A photo that was edited or replaced still has its previous thumbnail
+            old_thumb = _read_image_safe(row["thumb_path"]) if row["thumb_path"] else None
+
             # Generate thumbnail
             thumb_result = generate_thumbnail(image_path, thumbs_dir, image_id)
 
             if thumb_result is not None:
                 thumb_path, width, height = thumb_result
-                db.update_thumb(image_id, thumb_path, width, height)
+                # Without a previous thumbnail to compare, keep the faces: they may carry names
+                changed = old_thumb is not None and not is_same_picture(
+                    old_thumb, _read_image_safe(thumb_path)
+                )
+                db.update_thumb(image_id, thumb_path, width, height, picture_changed=changed)
 
                 # Store the SHA-256 hash for future moved-file detection
                 if sha256:

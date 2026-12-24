@@ -554,9 +554,12 @@ class Database:
         return cur.rowcount
 
     def update_thumb(self, image_id: int, thumb_path: str,
-                     width: int, height: int) -> None:
+                     width: int, height: int, picture_changed: bool = False) -> None:
         """
         Store the thumbnail path and image dimensions after generating a thumbnail.
+
+        Stored faces are removed, so that they are detected again, if the dimensions differ from
+        before or picture_changed is True (see is_same_picture).
         """
         old = self._conn.execute(
             "SELECT width, height FROM images WHERE id = ?", (image_id,)
@@ -568,8 +571,8 @@ class Database:
             and (old["width"], old["height"]) != (width, height)
         )
         affected = set()
-        if dims_changed:
-            # Crop/rotate/resize: stored face boxes no longer match the pixels.
+        if dims_changed or picture_changed:
+            # Crop/rotate/resize/replaced: stored face boxes no longer match the pixels.
             affected = {
                 r[0] for r in self._conn.execute(
                     "SELECT DISTINCT person_id FROM faces "
@@ -578,6 +581,7 @@ class Database:
                 )
             }
             self._conn.execute("DELETE FROM faces WHERE image_id = ?", (image_id,))
+            self._conn.execute("UPDATE images SET doc_score = 0.0 WHERE id = ?", (image_id,))
         self._conn.execute(
             "UPDATE images SET thumb_path = ?, width = ?, height = ? WHERE id = ?",
             (thumb_path, width, height, image_id),

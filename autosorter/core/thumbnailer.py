@@ -322,6 +322,19 @@ def generate_thumbnail(
     return str(thumb_path), orig_w, orig_h
 
 
+def is_same_picture(old: np.ndarray, new: np.ndarray) -> bool:
+    """
+    True if two thumbnails show the same picture, so that faces found in one fit the other.
+
+    Compares the pattern of light and dark, which survives re-saving, brightness changes and
+    black-and-white filters, but not rotating, cropping or replacing the photo.
+    """
+    new = cv2.resize(new, (old.shape[1], old.shape[0]), interpolation=cv2.INTER_AREA)
+    old, new = (cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) for img in (old, new))
+    # For images of equal size this is a single number: 1.0 = same pattern, 0 = unrelated
+    return float(cv2.matchTemplate(new, old, cv2.TM_CCOEFF_NORMED)[0, 0]) > 0.9
+
+
 def read_taken_at(image_path: str, mtime: float) -> Optional[str]:
     """
     When the photo was taken, as sortable text ("2024-05-01 13:22:05").

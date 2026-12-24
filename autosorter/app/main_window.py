@@ -1093,6 +1093,7 @@ class MainWindow(QMainWindow):
         self._pipeline_running = False
         self._wait_for_pipeline_thread()
         self._sidebar_scan_box.setVisible(False)
+        QPixmapCache.clear()  # photos that were edited have a new thumbnail under the same name
 
         home = self._pages.get("home")
         if home is not None and hasattr(home, "set_scanning_state"):
