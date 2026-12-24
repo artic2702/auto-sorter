@@ -18,10 +18,12 @@ from PySide6.QtCore import (
     QRect,
     QSize,
     Qt,
+    QUrl,
     Signal,
 )
 from PySide6.QtGui import (
     QColor,
+    QDesktopServices,
     QIcon,
     QImageReader,
     QMouseEvent,
@@ -33,7 +35,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QDialog,
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -63,9 +64,11 @@ from autosorter.app.widgets import (
     ElidedLabel,
     EmptyStateWidget,
     PageHeader,
+    friendly_export_error,
     person_label_map,
 )
 from autosorter.core.db import Database
+from autosorter.core.export_worker import ExportWorker
 
 if TYPE_CHECKING:
     from autosorter.app.main_window import MainWindow
@@ -960,6 +963,7 @@ class PersonDetailPanel(QWidget):
     back_requested = Signal()
     merged = Signal(str, object)
     delete_requested = Signal(int, str)
+    export_requested = Signal(int, str)
 
     def __init__(
         self,
@@ -1445,33 +1449,12 @@ class PersonDetailPanel(QWidget):
         self._reload_data()
 
     def _on_export_person_clicked(self) -> None:
-        if self._data_folder is None or self._person is None:
-            return
-        from autosorter.core.export import export_library
+        if self._person is not None:
+            self.export_requested.emit(int(self._person["id"]), str(self._person["display_name"]))
 
-        name = self._person["display_name"]
-        folder = QFileDialog.getExistingDirectory(self, f"Export photos of {name}")
-        if not folder:
-            return
-        try:
-            with Database(self._data_folder / "library.db") as db:
-                res = export_library(
-                    db=db,
-                    export_root=Path(folder),
-                    person_ids=[self._person["id"]],
-                    include_group=False,
-                    include_unknown=False,
-                    include_docs=False,
-                )
-            message = f"Exported {res['files_copied']} photos of {name} to:\n{folder}"
-            if res["files_failed"]:
-                message += (
-                    f"\n\n{res['files_failed']} could not be copied. Close any program using "
-                    "them, then export again."
-                )
-            QMessageBox.information(self, "Export Complete", message)
-        except Exception as e:
-            QMessageBox.critical(self, "Export Error", str(e))
+    def set_exporting(self, exporting: bool) -> None:
+        self._export_btn.setEnabled(not exporting)
+        self._export_btn.setText("Exporting..." if exporting else "Export")
 
     def _on_delete_person_clicked(self) -> None:
         if self._person is None:
@@ -1726,6 +1709,7 @@ class PeoplePanel(QWidget):
         self._show_hidden = False
         self._last_cols = 0
         self._restore_person_id: Optional[int] = None
+        self._export_worker: Optional[ExportWorker] = None
 
         self._build_ui()
 
@@ -1784,6 +1768,7 @@ class PeoplePanel(QWidget):
         self._detail_view.changed.connect(self._on_detail_changed)
         self._detail_view.merged.connect(self._show_merge_toast)
         self._detail_view.delete_requested.connect(self._on_delete_requested)
+        self._detail_view.export_requested.connect(self._on_export_requested)
         self._stack.addWidget(self._detail_view)
 
     def set_data_folder(self, data_folder: Optional[Path]) -> None:
@@ -2013,6 +1998,70 @@ class PeoplePanel(QWidget):
         self.load_persons()
         self._mw._update_library_summary()
         self._mw.show_toast(f"Restored \"{display_name}\".")
+
+    # ------------------------------------------------------------------
+    # Export one person (in the background)
+    # ------------------------------------------------------------------
+
+    def _on_export_requested(self, person_id: int, display_name: str) -> None:
+        if self._data_folder is None or self._mw is None or self._export_worker is not None:
+            return
+        folder = self._mw.pick_export_folder(f"Export photos of {display_name}")
+        if folder is None:
+            return
+        self._detail_view.set_exporting(True)
+        self._export_worker = ExportWorker(
+            self._data_folder,
+            folder,
+            person_ids=[person_id],
+            include_group=False,
+            include_unknown=False,
+            include_docs=False,
+        )
+        self._export_worker.finished.connect(
+            lambda result: self._on_export_finished(result, display_name, folder)
+        )
+        self._export_worker.error.connect(self._on_export_error)
+        self._export_worker.start()
+
+    def _on_export_finished(self, result: dict, name: str, folder: Path) -> None:
+        self._release_export_worker()
+        if result["cancelled"]:
+            return
+        in_folder = result["files_copied"] + result["files_skipped"]
+        failed = result["files_failed"]
+        if failed:
+            self._mw.show_toast(
+                f"{failed:,} of {in_folder + failed:,} photos of {name} could not be copied. "
+                "Close any program using them, then export again.",
+                kind="error",
+                duration_ms=8000,
+            )
+            return
+        self._mw.show_toast(
+            f"{in_folder:,} photo{'' if in_folder == 1 else 's'} of {name} saved to "
+            f"\"{folder.name}\".",
+            duration_ms=6000,
+            undo_callback=lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))),
+            action_text="Open folder",
+        )
+
+    def _on_export_error(self, message: str) -> None:
+        self._release_export_worker()
+        self._mw.show_toast(friendly_export_error(message), kind="error", duration_ms=6000)
+
+    def _release_export_worker(self) -> None:
+        # Both signals are emitted as the very last step of run(), so this wait is brief
+        worker, self._export_worker = self._export_worker, None
+        worker.wait()
+        worker.deleteLater()
+        self._detail_view.set_exporting(False)
+
+    def stop_export(self, timeout_ms: int = 5000) -> None:
+        """Cancel a running export. If a large file keeps it busy, the window waits for it."""
+        if self._export_worker is not None:
+            self._export_worker.cancel()
+            self._export_worker.wait(timeout_ms)
 
     def _on_delete_requested(self, person_id: int, display_name: str) -> None:
         if self._data_folder is None:

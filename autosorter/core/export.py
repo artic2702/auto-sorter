@@ -65,6 +65,16 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 _MAX_FOLDER_NAME_LEN = 120
 
 
+def is_inside_library(dest: Path, photo_folder: Optional[Path]) -> bool:
+    """True if exporting to dest would put copies where the next scan finds them as new photos."""
+    if photo_folder is None:
+        return False
+    try:
+        return dest.resolve().is_relative_to(photo_folder.resolve())
+    except OSError:
+        return False
+
+
 def _safe_folder_name(name: str) -> str:
     """
     Sanitize a person display name for use as a folder name on Windows.

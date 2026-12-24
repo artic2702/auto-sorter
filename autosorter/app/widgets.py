@@ -196,6 +196,17 @@ class EmptyStateWidget(QWidget):
             self._action_btn.setVisible(bool(action_text))
 
 
+def friendly_export_error(raw: str) -> str:
+    low = (raw or "").lower()
+    if "permission" in low or "access is denied" in low:
+        return "Cannot write to that folder. Choose another folder or check folder permissions."
+    if "space" in low or "disk full" in low:
+        return "Not enough free disk space in the destination folder."
+    if "not found" in low or "no such file" in low:
+        return "The photo or destination folder could not be found."
+    return "Could not complete the export. Please verify the destination folder and try again."
+
+
 def person_label_map(persons: Iterable[Any]) -> Dict[int, str]:
     """Return consistent display labels: user-set names or 'Unnamed 1', 'Unnamed 2'."""
     labels: Dict[int, str] = {}

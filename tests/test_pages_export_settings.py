@@ -11,7 +11,7 @@ from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QApplication
 
 from autosorter.app import export_page
-from autosorter.app.export_page import _friendly_export_error
+from autosorter.app.widgets import friendly_export_error
 from autosorter.app.main_window import MainWindow
 from autosorter.app.theme import ThemeManager, get_theme_manager
 from autosorter.app.widgets import PageHeader
@@ -92,7 +92,7 @@ def test_export_three_steps_progress_and_toast(tmp_path):
     assert exp._dest_lbl.toolTip() == str(export_dest)
 
     # Plain-language error formatting
-    assert "permissions" in _friendly_export_error("PermissionError: [Errno 13]").lower()
+    assert "permissions" in friendly_export_error("PermissionError: [Errno 13]").lower()
 
     # Step 3: run export worker to completion -> Open folder toast
     exp._start_export()

@@ -46,6 +46,7 @@ from autosorter.app.theme import (
     get_theme_manager,
 )
 from autosorter.app.widgets import ToastBanner
+from autosorter.core.export import is_inside_library
 from autosorter.core.perf import SpeedMode
 from autosorter.logging_setup import setup_logging
 
@@ -716,6 +717,21 @@ class MainWindow(QMainWindow):
                 duration_ms=10000,
             )
 
+    def pick_export_folder(self, title: str) -> Optional[Path]:
+        """Ask where to export to. Returns None if cancelled or the folder is not suitable."""
+        folder = QFileDialog.getExistingDirectory(self, title)
+        if not folder:
+            return None
+        if is_inside_library(Path(folder), self._photo_folder):
+            self.show_toast(
+                "Choose a destination outside your photo folder so exported copies "
+                "aren't scanned again.",
+                kind="error",
+                duration_ms=6000,
+            )
+            return None
+        return Path(folder)
+
     def _pick_data_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select data storage folder")
         if not folder:
@@ -1200,7 +1216,7 @@ class MainWindow(QMainWindow):
         exp = self._pages.get("export")
         if exp is not None:
             candidates.append(getattr(exp, "_worker", None))
-        for key in ("photos", "favorites"):
+        for key in ("photos", "favorites", "people"):
             page = self._pages.get(key)
             if page is not None:
                 candidates.append(getattr(page, "_export_worker", None))
@@ -1223,7 +1239,7 @@ class MainWindow(QMainWindow):
             self._closing_pending = False
         # Ask every background worker to stop, without ever terminating a thread.
         self._stop_pipeline_and_wait()
-        for key in ("photos", "favorites"):
+        for key in ("photos", "favorites", "people"):
             page = self._pages.get(key)
             if page is not None and hasattr(page, "stop_export"):
                 page.stop_export()

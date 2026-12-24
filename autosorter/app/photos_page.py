@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any, List, Optional
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QComboBox,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -413,8 +412,8 @@ class _BaseGalleryPage(QWidget):
         sel = self._grid.selected_rows()
         if not sel:
             return
-        folder = QFileDialog.getExistingDirectory(self, "Export selected photos to")
-        if not folder:
+        folder = self._mw.pick_export_folder("Export selected photos to")
+        if folder is None:
             return
         paths = [r["path"] for r in sel if r["path"]]
         _prune_retired_exports()
@@ -424,7 +423,7 @@ class _BaseGalleryPage(QWidget):
                 _RETIRED_EXPORT_WORKERS.append(self._export_worker)
             self._export_worker = None
         self._bar_export_btn.setEnabled(False)
-        self._export_worker = _CopyExportWorker(paths, Path(folder))
+        self._export_worker = _CopyExportWorker(paths, folder)
         self._export_worker.done.connect(self._on_bulk_export_done)
         self._export_worker.start()
 

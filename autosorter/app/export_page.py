@@ -14,7 +14,6 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -29,7 +28,13 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
-from autosorter.app.widgets import ElidedLabel, EmptyStateWidget, PageHeader, person_label_map
+from autosorter.app.widgets import (
+    ElidedLabel,
+    EmptyStateWidget,
+    PageHeader,
+    friendly_export_error,
+    person_label_map,
+)
 
 if TYPE_CHECKING:
     from autosorter.app.main_window import MainWindow
@@ -60,17 +65,6 @@ def _divider() -> QFrame:
     d.setFrameShape(QFrame.Shape.NoFrame)
     d.setFixedHeight(1)
     return d
-
-
-def _friendly_export_error(raw: str) -> str:
-    low = (raw or "").lower()
-    if "permission" in low or "access is denied" in low:
-        return "Cannot write to that folder. Choose another folder or check folder permissions."
-    if "space" in low or "disk full" in low:
-        return "Not enough free disk space in the destination folder."
-    if "not found" in low or "no such file" in low:
-        return "The photo or destination folder could not be found."
-    return "Could not complete the export. Please verify the destination folder and try again."
 
 
 def _photos_phrase(count: int) -> str:
@@ -395,29 +389,13 @@ class ExportPage(QWidget):
         ]
 
     def _pick_dest(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Choose export destination")
-        if not folder:
+        folder = self._mw.pick_export_folder("Choose export destination")
+        if folder is None:
             return
-        # Exporting into the photo folder would put copies where the next scan finds them,
-        # duplicating the library. Refuse that destination (equal to, or inside, the library).
-        photo_folder = self._mw.photo_folder
-        if photo_folder is not None:
-            try:
-                inside_library = Path(folder).resolve().is_relative_to(photo_folder.resolve())
-            except OSError:
-                inside_library = False
-            if inside_library:
-                self._mw.show_toast(
-                    "Choose a destination outside your photo folder so exported copies "
-                    "aren't scanned again.",
-                    kind="error",
-                    duration_ms=6000,
-                )
-                return
         self._completed_once = False
-        self._dest_folder = Path(folder)
-        self._dest_lbl.setText(folder)
-        self._dest_lbl.setToolTip(folder)
+        self._dest_folder = folder
+        self._dest_lbl.setText(str(folder))
+        self._dest_lbl.setToolTip(str(folder))
         self._dest_lbl.setProperty("role", "primary")
         self._dest_lbl.style().unpolish(self._dest_lbl)
         self._dest_lbl.style().polish(self._dest_lbl)
@@ -565,7 +543,7 @@ class ExportPage(QWidget):
         self._progress_detail.setVisible(False)
         self._cleanup_worker()
         self._update_controls()
-        friendly = _friendly_export_error(message)
+        friendly = friendly_export_error(message)
         self._summary_lbl.setText(friendly)
         self._mw.show_toast(friendly, kind="error", duration_ms=6000)
 
