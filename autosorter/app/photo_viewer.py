@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from autosorter.app.collections_store import CollectionsStore
+from autosorter.core.collections_store import CollectionsStore
 from autosorter.app.icons import get_icon
 from autosorter.app.widgets import ElidedLabel, person_label_map
 from autosorter.core.thumbnailer import _read_image_safe

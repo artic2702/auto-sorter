@@ -214,10 +214,26 @@ def _m4_images_sha256_index(conn: sqlite3.Connection) -> None:
     # Every new photo is looked up by hash to see whether it is a moved one (reattach_by_hash)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_images_sha256 ON images(sha256, status)")
 
-_MIGRATIONS = [  # -> versions 2, 3, 4
+def _m5_collections(conn: sqlite3.Connection) -> None:
+    # Used by collections_store.py. album_id 0 is favorites. Photos are not linked to images.id:
+    # an entry must outlive its row, so that a photo is recognised when it comes back.
+    conn.execute("CREATE TABLE IF NOT EXISTS albums (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS album_photos (id INTEGER PRIMARY KEY, album_id INTEGER NOT NULL, "
+        "path TEXT, sha256 TEXT)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_album_photos_path ON album_photos(album_id, path)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_album_photos_sha256 ON album_photos(album_id, sha256)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS hidden_people (person_id INTEGER PRIMARY KEY, display_name TEXT NOT NULL, "
+        "face_ids TEXT NOT NULL)"  # a JSON list
+    )
+
+_MIGRATIONS = [  # -> versions 2, 3, 4, 5
     _m2_images_error_count,
     _m3_persons_cover_is_user_set,
     _m4_images_sha256_index,
+    _m5_collections,
 ]
 _LATEST_SCHEMA = 1 + len(_MIGRATIONS)
 

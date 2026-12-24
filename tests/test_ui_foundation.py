@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PIL import Image
 from PySide6.QtWidgets import QApplication, QWidget
 
-from autosorter.app.collections_store import CollectionsStore
+from autosorter.core.collections_store import CollectionsStore
 from autosorter.app.icons import clear_icon_cache, get_icon_pixmap
 from autosorter.app.main_window import MainWindow, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH
 from autosorter.app.theme import DARK_TOKENS, LIGHT_TOKENS, ThemeManager, generate_qss

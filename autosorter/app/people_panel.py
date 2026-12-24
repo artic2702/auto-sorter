@@ -1632,6 +1632,7 @@ class PeoplePanel(QWidget):
                     visible_persons, hidden_cnt = list(all_persons), 0
 
                 display_list = list(all_persons) if self._show_hidden else visible_persons
+                visible_ids = {p["id"] for p in visible_persons}
 
                 if not display_list:
                     self._count_lbl.setText("0 people")
@@ -1662,11 +1663,7 @@ class PeoplePanel(QWidget):
                         cf = db.get_face_by_id(p["cover_face_id"])
                         if cf:
                             cover_thumb = cf["thumb_path"]
-                    is_hid = bool(
-                        store is not None
-                        and store.is_person_hidden(p["id"], face_ids_map.get(p["id"]))
-                    )
-                    card = PersonCard(p, cover_thumb, is_hidden=is_hid)
+                    card = PersonCard(p, cover_thumb, is_hidden=p["id"] not in visible_ids)
                     card.renamed.connect(self._on_person_renamed)
                     card.clicked.connect(self.open_person)
                     card.merge_requested.connect(self._on_merge_requested)

@@ -151,7 +151,7 @@ Auto-Sorter stores all library data locally in two places on your PC:
 
 | Location | What is stored | Notes |
 |---|---|---|
-| `<photo_folder>/.autosorter/` *(or your custom data folder)* | `library.db` (SQLite WAL: paths, hashes, boxes, 128-D embeddings, person labels), `thumbs/` (256 px photo thumbnails), `face_thumbs/` (112×112 aligned face-crop thumbnails), `collections.json` (favorites, custom albums, hidden people; the previous version is kept as `collections.json.bak`), `<data_folder>/autosorter.log` (rotating log) | Stored as **unencrypted local files**. Keep `.autosorter/` private and out of shared/public folders or cloud backups if biometric/metadata privacy matters. |
+| `<photo_folder>/.autosorter/` *(or your custom data folder)* | `library.db` (SQLite WAL: paths, hashes, boxes, 128-D embeddings, person labels, favorites, custom albums, hidden people), `thumbs/` (256 px photo thumbnails), `face_thumbs/` (112×112 aligned face-crop thumbnails), `<data_folder>/autosorter.log` (rotating log) | Stored as **unencrypted local files**. A `collections.json` from an earlier version is imported once and then no longer used. Keep `.autosorter/` private and out of shared/public folders or cloud backups if biometric/metadata privacy matters. |
 | Windows Registry via Qt `QSettings` (`AutoSorter` / `Auto-Sorter`) | UI preferences (`ui/theme`, `ui/geometry`, `pipeline/speed_mode`) and the folders to reopen at startup (`library/photo_folder`, `library/data_folder`) | Contains the path of your photo folder, but no photo filenames, person names, or face data. |
 
 - **Static network & privacy audit:** Application code ([autosorter/](autosorter)), [tools/](tools), [packaging/](packaging), installer configuration ([packaging/installer.iss](packaging/installer.iss)), and automated checks (`TestOfflineZeroNetworkIntegrity`) contain zero outbound HTTP/socket calls, analytics, or telemetry. (The only desktop-service call in the app opens your local export folder in Windows Explorer via `file://` when you click **Open folder** after exporting.)
@@ -200,8 +200,8 @@ auto-sorter/
 │   ├── __main__.py           # GUI entry point (python -m autosorter)
 │   ├── paths.py              # Model & frozen-bundle path resolution
 │   ├── logging_setup.py      # Per-library rotating log setup
-│   ├── core/                 # Scanner, SQLite WAL DB, thumbnailer, YuNet/SFace, clustering, export
-│   ├── app/                  # PySide6 8-page shell, virtualized grid, Photo Viewer, collections
+│   ├── core/                 # Scanner, SQLite WAL DB, thumbnailer, YuNet/SFace, clustering, albums, export
+│   ├── app/                  # PySide6 8-page shell, virtualized grid, Photo Viewer
 │   └── models/               # Bundled YuNet & SFace ONNX models + model licenses
 ├── packaging/                # PyInstaller spec, automated build script, icon generator, Inno Setup script
 ├── tests/                    # Automated pytest suite (unit, clustering, image safety, headless UI)

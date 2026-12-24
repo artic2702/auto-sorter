@@ -329,7 +329,7 @@ class _BaseGalleryPage(QWidget):
             self._bar_fav_btn.setText("Remove favorite")
         else:
             store = self._mw.collections_store
-            all_fav = all(store.is_favorite(r) for r in sel)
+            all_fav = store.all_favorites(sel)
             self._bar_fav_btn.setText("Unfavorite" if all_fav else "Favorite")
         self._position_action_bar()
         self._action_bar.show()
@@ -349,7 +349,7 @@ class _BaseGalleryPage(QWidget):
         if not sel:
             return
         store = self._mw.collections_store
-        if self._favorites_only or all(store.is_favorite(r) for r in sel):
+        if self._favorites_only or store.all_favorites(sel):
             store.remove_favorites(sel)
             self._mw._update_library_summary()
             self._mw.show_toast(

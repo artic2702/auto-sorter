@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
-from autosorter.app.collections_store import CollectionsStore
+from autosorter.core.collections_store import CollectionsStore
 from autosorter.app.main_window import MainWindow
 from autosorter.app.photo_viewer import PhotoViewer
 from autosorter.core.db import Database

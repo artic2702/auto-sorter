@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 
 from autosorter import __version__
 from autosorter.app.app_settings import app_settings
-from autosorter.app.collections_store import CollectionsStore
+from autosorter.core.collections_store import CollectionsStore
 from autosorter.app.library_lock import lock_library, unlock_library
 from autosorter.app.icons import get_icon
 from autosorter.app.theme import (
@@ -569,13 +569,10 @@ class MainWindow(QMainWindow):
                         if self._collections.list_hidden_people()
                         else {}
                     )
-                    for p in db.get_all_persons():
-                        if self._collections.is_person_hidden(
-                            p["id"], face_ids_map.get(p["id"])
-                        ):
-                            continue
-                        if query in p["display_name"].lower():
-                            matches_people.append(p)
+                    visible, _hidden = self._collections.filter_visible_persons(
+                        db.get_all_persons(), face_ids_map
+                    )
+                matches_people = [p for p in visible if query in p["display_name"].lower()]
             except Exception:
                 pass
 

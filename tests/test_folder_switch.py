@@ -153,14 +153,14 @@ def test_switching_between_two_populated_folders_updates_panels(tmp_path):
 
     assert window.library_state["total"] == 10
     assert window.library_state["persons"] == 3
-    assert window.collections_store.store_path == folder_a / ".autosorter" / "collections.json"
+    assert window.collections_store.store_path == folder_a / ".autosorter" / "library.db"
 
     with patch("PySide6.QtWidgets.QFileDialog.getExistingDirectory", return_value=str(folder_b)):
         window._pick_photo_folder()
 
     assert window.library_state["total"] == 4
     assert window.library_state["persons"] == 1
-    assert window.collections_store.store_path == folder_b / ".autosorter" / "collections.json"
+    assert window.collections_store.store_path == folder_b / ".autosorter" / "library.db"
     window.close()
     app.processEvents()
 
