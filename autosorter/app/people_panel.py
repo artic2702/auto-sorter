@@ -1413,7 +1413,7 @@ class PersonDetailPanel(QWidget):
         if self._data_folder is None or self._person is None:
             return
         with Database(self._data_folder / "library.db") as db:
-            db.update_person_cover(self._person["id"], face_id)
+            db.update_person_cover(self._person["id"], face_id, user_set=True)
         self._reload_data()
 
     def _on_merge_clicked(self) -> None:

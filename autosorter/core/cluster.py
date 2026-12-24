@@ -373,7 +373,7 @@ class ClusterEngine:
 
 def pick_cover_faces(db: Database) -> None:
     """
-    For each person, set the cover face to the highest-quality face.
+    For each person, set the cover face to the highest-quality face (or keep the user's pick).
 
     Called after clustering is complete. The cover face is the thumbnail
     displayed on the person card in the People panel.
@@ -381,9 +381,7 @@ def pick_cover_faces(db: Database) -> None:
     for person in db.get_all_persons():
         faces = db.get_faces_for_person(person["id"])
         if faces:
-            # faces are ordered by quality DESC, so first = best
-            best_face = faces[0]
-            db.update_person_cover(person["id"], best_face["id"])
+            db.refresh_person_cover(person, faces)
 
 
 def consolidate_clusters(db: Database, merge_threshold: float = T_MERGE_CENTROIDS) -> int:

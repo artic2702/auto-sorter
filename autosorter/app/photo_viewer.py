@@ -789,7 +789,7 @@ class PhotoViewer(QWidget):
             from autosorter.core.db import Database
 
             with Database(self._data_folder / "library.db") as db:
-                db.update_person_cover(fresh_face["person_id"], face_id)
+                db.update_person_cover(fresh_face["person_id"], face_id, user_set=True)
             self.changed.emit()
         elif action == similar_act:
             from autosorter.app.similar_panel import SimilarPanel

@@ -218,7 +218,12 @@ def _m2_images_error_count(conn: sqlite3.Connection) -> None:
     if "error_count" not in cols:
         conn.execute("ALTER TABLE images ADD COLUMN error_count INTEGER NOT NULL DEFAULT 0")
 
-_MIGRATIONS = [_m2_images_error_count]          # -> version 2
+def _m3_persons_cover_is_user_set(conn: sqlite3.Connection) -> None:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(persons)")}
+    if "cover_is_user_set" not in cols:
+        conn.execute("ALTER TABLE persons ADD COLUMN cover_is_user_set INTEGER NOT NULL DEFAULT 0")
+
+_MIGRATIONS = [_m2_images_error_count, _m3_persons_cover_is_user_set]  # -> versions 2, 3
 _LATEST_SCHEMA = 1 + len(_MIGRATIONS)
 
 
@@ -1027,16 +1032,19 @@ class Database:
         ).fetchone()
         return (row["seq"] if row else 0) + 1
 
-    def update_person_cover(self, person_id: int, face_id: int) -> None:
+    def update_person_cover(self, person_id: int, face_id: int, user_set: bool = False) -> None:
         """
         Set the cover face for a person card.
+
+        user_set=True means the user picked it: it then stays for as long as that face belongs
+        to the person, instead of being replaced by the best-quality face.
 
         The cover face is the thumbnail shown on the person card in the
         People panel. We pick the highest-quality face automatically.
         """
         self._conn.execute(
-            "UPDATE persons SET cover_face_id = ? WHERE id = ?",
-            (face_id, person_id),
+            "UPDATE persons SET cover_face_id = ?, cover_is_user_set = ? WHERE id = ?",
+            (face_id, int(user_set), person_id),
         )
         self._commit()
 
@@ -1063,12 +1071,13 @@ class Database:
         If no faces remain, deletes the empty person.
         """
         faces = self.get_faces_for_person(person_id)
+        person = self.get_person_by_id(person_id)
         if not faces:
-            person = self.get_person_by_id(person_id)
             if person is not None and person["name_is_user_set"]:
                 # Never silently delete a person the user named.
                 self._conn.execute(
-                    "UPDATE persons SET centroid = NULL, face_count = 0, cover_face_id = NULL WHERE id = ?",
+                    "UPDATE persons SET centroid = NULL, face_count = 0, cover_face_id = NULL, "
+                    "cover_is_user_set = 0 WHERE id = ?",
                     (person_id,),
                 )
             else:
@@ -1097,19 +1106,19 @@ class Database:
         else:
             centroid_bytes = None
 
-        # Best face is first in list (ordered by quality DESC)
-        best_face_id = faces[0]["id"]
-        face_count = len(faces)
+        self.update_person_centroid(person_id, centroid_bytes, len(faces))
+        if person is not None:
+            self.refresh_person_cover(person, faces)
 
-        self._conn.execute(
-            """
-            UPDATE persons
-            SET centroid = ?, face_count = ?, cover_face_id = ?
-            WHERE id = ?
-            """,
-            (centroid_bytes, face_count, best_face_id, person_id),
-        )
-        self._commit()
+    def refresh_person_cover(self, person: sqlite3.Row, faces: list) -> None:
+        """
+        Use the best-quality face as cover, unless the user picked one that is still valid.
+
+        faces must be get_faces_for_person(person["id"]): not empty, best quality first.
+        """
+        if person["cover_is_user_set"] and any(f["id"] == person["cover_face_id"] for f in faces):
+            return
+        self.update_person_cover(person["id"], faces[0]["id"])
 
     def merge_persons(self, source_person_id: int, target_person_id: int) -> None:
         """
