@@ -43,7 +43,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, Collection, List, Optional, Tuple
 
 import cv2
 from PySide6.QtCore import QThread, Signal
@@ -233,6 +233,30 @@ class PipelineWorker(QThread):
                 db.close()
 
     # ──────────────────────────────────────────────────────────────────
+    # Worker threads (used by stages 1 and 2)
+    # ──────────────────────────────────────────────────────────────────
+
+    def _pool_size(self, n_items: int) -> int:
+        return max(1, min(self._worker_count, n_items))
+
+    def _worker_pool(self, n_items: int) -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(
+            max_workers=self._pool_size(n_items),
+            thread_name_prefix="scan",
+            initializer=set_current_thread_below_normal,
+        )
+
+    def _run_in_pool(self, executor: ThreadPoolExecutor, rows: list, fn: Callable):
+        """Yield (row, result, error) as workers finish. Stops handing out work when cancelled."""
+        return run_bounded(
+            executor,
+            rows,
+            fn,
+            max_inflight=self._pool_size(len(rows)) * 2,
+            should_cancel=lambda: self._cancel,
+        )
+
+    # ──────────────────────────────────────────────────────────────────
     # Stage 1: Scan
     # ──────────────────────────────────────────────────────────────────
 
@@ -285,66 +309,47 @@ class PipelineWorker(QThread):
         if self._cancel:
             return
 
-        # Phase 1c: Generate thumbnails for new/pending images
+        # Phase 1c: Generate thumbnails for new/pending images. Workers read and shrink the
+        # photos; this thread is the only one that writes to the library.
         thumbs_dir = self._data_folder / "thumbs"
-        pending_count = db.count_images(status="pending")
-        done = 0
+        rows = list(db.iter_pending())
+        missing_hashes = db.get_missing_hashes()
+        total = len(rows)
 
-        for row in db.iter_pending():
-            if self._cancel:
-                break
+        with self._worker_pool(total) as executor:
+            for done, (row, result, err) in enumerate(self._run_in_pool(
+                executor, rows, lambda r: _prepare_one_image(r, thumbs_dir, missing_hashes)
+            ), 1):
+                image_id, image_path = row["id"], row["path"]
+                detail = f"Thumbnails: {done}/{total}"
+                sha256, thumb = result or (None, None)
+                if err is not None:
+                    log.warning("Could not prepare %s", image_path, exc_info=err)
 
-            image_id = row["id"]
-            image_path = row["path"]
+                with db.transaction():
+                    if sha256 in missing_hashes:
+                        # The file was already processed under another path: move that row to the
+                        # new path. This also removes the duplicate pending row.
+                        if db.reattach_by_hash(sha256, image_path) is not None:
+                            summary["files_reattached"] += 1
+                            self.progress.emit(done, total, f"{detail} (reattached)")
+                            continue
+                        # Another copy of the same photo was matched first, so this one is new
+                        _, thumb = _prepare_one_image(row, thumbs_dir, frozenset())
 
-            # Compute SHA-256 first (for moved-file detection)
-            sha256 = compute_sha256(image_path)
-
-            # Try to reattach by hash (file was moved/renamed)
-            if sha256:
-                reattached_id = db.reattach_by_hash(sha256, image_path)
-                if reattached_id is not None:
-                    # The file was already processed under another path.
-                    # reattach_by_hash() moved that row to the new path and
-                    # already removed the duplicate pending row.
-                    summary["files_reattached"] += 1
-                    done += 1
-                    self.progress.emit(
-                        done, pending_count,
-                        f"Thumbnails: {done}/{pending_count} (reattached)"
-                    )
-                    continue
-
-            # A photo that was edited or replaced still has its previous thumbnail
-            old_thumb = _read_image_safe(row["thumb_path"]) if row["thumb_path"] else None
-
-            # Generate thumbnail
-            thumb_result = generate_thumbnail(image_path, thumbs_dir, image_id)
-
-            if thumb_result is not None:
-                thumb_path, width, height = thumb_result
-                # Without a previous thumbnail to compare, keep the faces: they may carry names
-                changed = old_thumb is not None and not is_same_picture(
-                    old_thumb, _read_image_safe(thumb_path)
-                )
-                db.update_thumb(image_id, thumb_path, width, height, picture_changed=changed)
-
-                # Store the SHA-256 hash for future moved-file detection
-                if sha256:
-                    db.set_image_sha256(image_id, sha256)
-
-                db.update_status(image_id, "processed")
-
-
-            else:
-                db.mark_image_error(image_id, "decode failed")
-                summary["errors"] += 1
-
-            done += 1
-            self.progress.emit(
-                done, pending_count,
-                f"Thumbnails: {done}/{pending_count}"
-            )
+                    if thumb is not None:
+                        thumb_path, width, height, picture_changed = thumb
+                        db.update_thumb(
+                            image_id, thumb_path, width, height, picture_changed=picture_changed
+                        )
+                        # Store the SHA-256 hash for future moved-file detection
+                        if sha256:
+                            db.set_image_sha256(image_id, sha256)
+                        db.update_status(image_id, "processed")
+                    else:
+                        db.mark_image_error(image_id, "decode failed")
+                        summary["errors"] += 1
+                self.progress.emit(done, total, detail)
 
         self._read_taken_dates(db)
 
@@ -390,21 +395,15 @@ class PipelineWorker(QThread):
 
         _preflight_models()  # systemic problem -> abort the run, don't mark every photo as failed
         face_thumbs_dir = self._data_folder / "face_thumbs"
-        n_workers = max(1, min(self._worker_count, total))
+        n_workers = self._pool_size(total)
         done = total_faces = total_embedded = 0
         self.progress.emit(0, total, f"Faces: 0/{total} images - {n_workers} worker(s)")
 
-        with ThreadPoolExecutor(
-            max_workers=n_workers,
-            thread_name_prefix="detect",
-            initializer=set_current_thread_below_normal,
-        ) as executor:
-            for row, result, err in run_bounded(
+        with self._worker_pool(total) as executor:
+            for row, result, err in self._run_in_pool(
                 executor,
                 rows,
                 lambda r: _detect_one_image(r["id"], r["path"], self._max_dimension),
-                max_inflight=n_workers * 2,
-                should_cancel=lambda: self._cancel,
             ):
                 image_id = row["id"]
                 if err is not None:
@@ -594,6 +593,30 @@ def _get_thread_models():
         _thread_local.detector = FaceDetector()
         _thread_local.recognizer = FaceRecognizer()
     return _thread_local.detector, _thread_local.recognizer
+
+
+def _prepare_one_image(
+    row, thumbs_dir: Path, missing_hashes: Collection[str]
+) -> Tuple[Optional[str], Optional[Tuple[str, int, int, bool]]]:
+    """
+    Hash one photo and create its thumbnail. Runs in a worker thread, does not use the database.
+
+    Returns (sha256, (thumb_path, width, height, picture_changed)). The second part is None if the
+    photo cannot be decoded, or was not needed because its hash is in missing_hashes: then it is
+    a moved photo, which already has a thumbnail.
+    """
+    sha256 = compute_sha256(row["path"])
+    if sha256 in missing_hashes:
+        return sha256, None
+
+    # A photo that was edited or replaced still has its previous thumbnail
+    old_thumb = _read_image_safe(row["thumb_path"]) if row["thumb_path"] else None
+    thumb = generate_thumbnail(row["path"], thumbs_dir, row["id"])
+    if thumb is None:
+        return sha256, None
+    # Without a previous thumbnail to compare, keep the faces: they may carry names
+    changed = old_thumb is not None and not is_same_picture(old_thumb, _read_image_safe(thumb[0]))
+    return sha256, (*thumb, changed)
 
 
 def _detect_one_image(

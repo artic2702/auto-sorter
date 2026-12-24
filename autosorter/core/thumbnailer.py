@@ -240,6 +240,24 @@ def _read_image_safe(
         return None
 
 
+def _upright_size(image_path: str) -> Optional[Tuple[int, int]]:
+    """
+    (width, height) of a photo as it is displayed, read from its header without decoding it.
+
+    None if only decoding can tell: Camera RAW files (we use their embedded preview) and files
+    that Pillow cannot open.
+    """
+    if os.path.splitext(image_path)[1].lower() in _RAW_EXTENSIONS:
+        return None
+    try:
+        with Image.open(image_path) as img:
+            width, height = img.size
+            sideways = img.getexif().get(0x0112) in (5, 6, 7, 8)  # EXIF orientation
+    except Exception:
+        return None
+    return (height, width) if sideways else (width, height)
+
+
 def generate_thumbnail(
     image_path: str,
     thumbs_dir: Path,
@@ -269,28 +287,30 @@ def generate_thumbnail(
     New size = 1080 × 0.133 = 144, 1920 × 0.133 = 256
     Result: 144×256 thumbnail
     """
-    # Read the original image
-    img = _read_image_safe(image_path)
+    # A JPEG can be decoded at a fraction of its size, which is several times faster. That is
+    # enough for a thumbnail, as long as the header tells us the original dimensions.
+    size = _upright_size(image_path)
+    img = _read_image_safe(image_path, max_decode_dim=2 * THUMB_MAX if size else None)
     if img is None:
         return None
 
-    # Get original dimensions
-    orig_h, orig_w = img.shape[:2]
+    orig_w, orig_h = size or (img.shape[1], img.shape[0])
     # shape is (height, width, channels) — note height comes FIRST!
     # This is because images are stored as 2D arrays of rows (height) × columns (width).
 
-    if orig_h == 0 or orig_w == 0:
+    height, width = img.shape[:2]
+    if height == 0 or width == 0:
         return None  # Degenerate image
 
     # Calculate scale factor to fit within THUMB_MAX × THUMB_MAX
-    scale = THUMB_MAX / max(orig_h, orig_w)
+    scale = THUMB_MAX / max(height, width)
 
     if scale < 1.0:
         # Image is bigger than 256px → shrink it
         # Clamp to >= 1 px: an extreme panorama (e.g. 10000x20) would otherwise round a
         # side down to 0 and make cv2.resize raise.
-        new_w = max(1, int(orig_w * scale))
-        new_h = max(1, int(orig_h * scale))
+        new_w = max(1, round(width * scale))
+        new_h = max(1, round(height * scale))
         # cv2.INTER_AREA is the best interpolation method for shrinking.
         # It averages pixels together (anti-aliasing), avoiding jagged edges.
         # Other methods (INTER_LINEAR, INTER_NEAREST) look worse when downscaling.

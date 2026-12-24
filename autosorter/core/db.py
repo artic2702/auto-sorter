@@ -1613,6 +1613,12 @@ class Database:
     def get_image_by_id(self, image_id: int):
         return self._conn.execute("SELECT * FROM images WHERE id = ?", (image_id,)).fetchone()
 
+    def get_missing_hashes(self) -> set:
+        """Content hashes of missing photos: a new file with one of these was moved or renamed."""
+        return {r[0] for r in self._conn.execute(
+            "SELECT DISTINCT sha256 FROM images WHERE status = 'missing' AND sha256 IS NOT NULL"
+        )}
+
     def set_image_sha256(self, image_id: int, sha256: str) -> None:
         self._conn.execute("UPDATE images SET sha256 = ? WHERE id = ?", (sha256, image_id))
         self._commit()
