@@ -503,7 +503,10 @@ class PipelineWorker(QThread):
         db.clear_orphaned_person_ids()
 
         total = db.count_unassigned_faces()
-        if total == 0:
+        # "0" means no face was added since the last clustering. Faces can still be unassigned
+        # then (unknown people, or removed by the user), but clustering again would only shuffle
+        # the existing groups. The flag is absent in libraries from older versions.
+        if total == 0 or db.get_meta("needs_clustering") == "0":
             # Nothing to cluster — just report existing state
             db.set_meta("needs_clustering", "0")
             summary["persons_found"] = db.count_persons()

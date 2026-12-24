@@ -18,7 +18,7 @@ Pipeline:
 """
 
 from dataclasses import dataclass
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
@@ -505,6 +505,20 @@ def propagate_peripheral_faces(
     return assignments, unknown_faces
 
 
+def _continued_person(
+    member_face_ids: List[int], old_person_of: Dict[int, int], old_groups: Dict[int, set]
+) -> Optional[int]:
+    """
+    The existing unnamed person this new group continues, or None if it is a new one.
+
+    More than half of the old person's faces must be in the group. That can be true for one group
+    only, so no person is ever continued twice.
+    """
+    overlap = Counter(old_person_of[f] for f in member_face_ids if f in old_person_of)
+    continued = [pid for pid, n in overlap.items() if 2 * n > len(old_groups[pid])]
+    return max(continued, key=lambda pid: (overlap[pid], -pid), default=None)
+
+
 def run_graph_clustering(
     db: Database,
     config: Optional[GraphClusterConfig] = None,
@@ -676,7 +690,15 @@ def run_graph_clustering(
         free_faces = db.get_clusterable_face_ids() - db.get_locked_face_ids(protected_pids)
         is_free = [int(fid) in free_faces for fid in face_ids]
 
-        db.delete_persons_except(protected_pids)
+        # Which unnamed person each face is in now, so that groups which stay (mostly) the same
+        # keep their id, "Person N" name and cover instead of becoming a new person every time.
+        old_groups = {
+            pid: fids for pid, fids in db.get_person_face_ids_map().items()
+            if pid not in protected_pids
+        }
+        old_person_of = {fid: pid for pid, fids in old_groups.items() for fid in fids}
+        kept_pids = set()
+
         db.reset_faces_to_auto([fid for fid, free in zip(face_ids.tolist(), is_free) if free])
 
         prot = {}
@@ -711,6 +733,12 @@ def run_graph_clustering(
                 # Record these photos on the protected person so a later cluster or leftover
                 # face from the same photo cannot also attach to it (co-occurrence firewall).
                 prot[best_pid][1].update(cluster_imgs)
+            elif old_pid := _continued_person(member_face_ids, old_person_of, old_groups):
+                target = old_pid
+                kept_pids.add(target)
+                db.update_person_centroid(
+                    target, FaceRecognizer.embedding_to_bytes(centroid), len(members)
+                )
             else:
                 person_number = db.get_next_person_number()
                 target = db.insert_person(
@@ -719,7 +747,10 @@ def run_graph_clustering(
                     face_count=len(members),
                     cover_face_id=int(member_face_ids[0]),
                 )
+                kept_pids.add(target)
             db.assign_faces_auto(member_face_ids, target, 1.0)
+
+        db.delete_persons_except(protected_pids | kept_pids)
 
         # Attach leftover (unknown/evicted) faces to protected persons when clearly closest.
         for idx in unknown_indices:

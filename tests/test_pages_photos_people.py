@@ -423,8 +423,13 @@ def test_hidden_unnamed_person_stays_hidden_across_home_sidebar_and_export_after
     app.processEvents()
     assert len(people_page._cards) == 1
 
-    # Simulate Re-scan: run_graph_clustering replaces unprotected unnamed persons with new person_ids
     with Database(data_dir / "library.db") as db:
+        run_graph_clustering(db)
+        assert db.get_person_by_id(hidden_orig_pid) is not None  # a re-scan keeps the person
+
+        # The id can still change, e.g. when a person's faces are regrouped differently
+        db._conn.execute("DELETE FROM persons WHERE id = ?", (hidden_orig_pid,))
+        db.clear_orphaned_person_ids()
         run_graph_clustering(db)
         new_ids = {p["id"] for p in db.get_all_persons()}
         assert len(new_ids) == 2
