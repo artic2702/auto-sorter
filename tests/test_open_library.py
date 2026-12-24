@@ -1,5 +1,23 @@
-"""Opening a library: quick, and upgraded once."""
+"""Opening a library: quick while a scan is writing, and upgraded once."""
+import sqlite3
+import time
+
 from autosorter.core.db import Database
+
+
+def test_opening_does_not_wait_for_a_writer(tmp_path):
+    path = tmp_path / "library.db"
+    with Database(path) as db:
+        db.upsert_image("/a.jpg", 1, 1.0)
+    writer = sqlite3.connect(path)
+    writer.execute("BEGIN IMMEDIATE")
+    try:
+        start = time.monotonic()
+        with Database(path) as db:
+            assert db.count_images() == 1
+        assert time.monotonic() - start < 1  # used to fail after 5 seconds
+    finally:
+        writer.close()
 
 
 def test_moved_photo_lookup_uses_the_index(tmp_path):

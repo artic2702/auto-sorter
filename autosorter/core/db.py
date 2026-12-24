@@ -285,6 +285,11 @@ class Database:
         # We enable them so that if we delete an image, its faces are also deleted.
         self._conn.execute("PRAGMA foreign_keys=ON")
 
+        # The UI opens the library for every query. Once it is up to date, opening must only read:
+        # creating tables needs the write lock, which would make the window wait for a scan.
+        if self._schema_version() >= _LATEST_SCHEMA:
+            return
+
         # --- Create tables ---
         # executescript() runs multiple SQL statements separated by semicolons.
         self._conn.executescript(_SCHEMA)
@@ -300,15 +305,16 @@ class Database:
         self._conn.commit()
         self._migrate()
 
+    def _schema_version(self) -> int:
+        return self._conn.execute("PRAGMA user_version").fetchone()[0]
+
     def _migrate(self) -> None:
-        version = self._conn.execute("PRAGMA user_version").fetchone()[0] or 1
-        for target in range(version + 1, _LATEST_SCHEMA + 1):
-            _MIGRATIONS[target - 2](self._conn)
-            self._conn.execute(f"PRAGMA user_version = {target}")
-            self._conn.commit()
-        if version == 1 and self._conn.execute("PRAGMA user_version").fetchone()[0] == 0:
-            self._conn.execute("PRAGMA user_version = 1")
-            self._conn.commit()
+        # All or nothing, and the version is read under the write lock, so two connections that
+        # open an old library at the same time cannot both upgrade it.
+        with self.transaction(immediate=True):
+            for target in range((self._schema_version() or 1) + 1, _LATEST_SCHEMA + 1):
+                _MIGRATIONS[target - 2](self._conn)
+                self._conn.execute(f"PRAGMA user_version = {target}")
 
     def _commit(self) -> None:
         """Commit unless inside a transaction() block (the block commits at exit)."""
