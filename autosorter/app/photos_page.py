@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-import shutil
 from typing import TYPE_CHECKING, Any, List, Optional
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -36,6 +35,7 @@ from autosorter.app.photo_grid import GRID_THUMB_SIZE, PhotoGridModel, PhotoGrid
 from autosorter.app.theme import ThemeTokens, get_theme_manager
 from autosorter.app.widgets import EmptyStateWidget, PageHeader
 from autosorter.core.db import Database
+from autosorter.core.export import _unique_dest_path, copy_file_atomic
 
 if TYPE_CHECKING:
     from autosorter.app.main_window import MainWindow
@@ -82,15 +82,8 @@ class _CopyExportWorker(QThread):
             src = Path(p)
             if not src.is_file():
                 continue
-            target = self._dest_dir / src.name
-            if target.exists():
-                stem, suf = src.stem, src.suffix
-                n = 2
-                while target.exists():
-                    target = self._dest_dir / f"{stem}_{n}{suf}"
-                    n += 1
             try:
-                shutil.copy2(src, target)
+                copy_file_atomic(src, _unique_dest_path(self._dest_dir, src.name))
                 copied += 1
             except Exception:
                 log.exception("Failed copying %s", src)

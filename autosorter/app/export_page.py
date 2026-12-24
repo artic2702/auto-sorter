@@ -530,6 +530,7 @@ class ExportPage(QWidget):
         self._cleanup_worker()
 
         copied = int(result.get("files_copied", 0))
+        failed = int(result.get("files_failed", 0))
         dest_path = self._dest_folder
         dest_name = dest_path.name if dest_path else "destination"
         cancelled = bool(result.get("cancelled"))
@@ -539,6 +540,14 @@ class ExportPage(QWidget):
         if cancelled:
             self._summary_lbl.setText(f"Export cancelled ({_photos_phrase(copied)} copied).")
             self._mw.show_toast("Export cancelled.")
+        elif failed:
+            self._summary_lbl.setText(
+                f"{_photos_phrase(copied)} saved to {dest_name}, but {_photos_phrase(failed)} could "
+                "not be copied. Close any program using them, then export again."
+            )
+            self._mw.show_toast(
+                f"{_photos_phrase(failed)} could not be exported.", kind="error", duration_ms=8000
+            )
         else:
             self._summary_lbl.setText(
                 f"Export complete — {_photos_phrase(copied)} saved to {dest_name}."

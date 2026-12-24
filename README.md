@@ -117,7 +117,7 @@ This builds a self-contained onedir bundle in `dist/AutoSorter/` (`AutoSorter.ex
 1. Open **Export** in the bottom section of the sidebar.
 2. **Choose what to copy:** Select **All people** or **Selected people only** (using **Select all** / **Select none** as needed), and optionally include **Group photos (2+ people)**, **Unassigned faces**, and **Text & Documents**.
 3. **Choose where to save:** Click **Choose folder...** and pick a destination folder **outside** your active photo folder (exporting inside the source photo folder is blocked so exported copies aren't re-indexed).
-4. **Run export:** Click **Start export**. Auto-Sorter copies files into sanitized person/album subfolders, duplicates group photos into each selected participant's folder, resolves filename collisions (`_2`, `_3`), and skips identical files if you re-run an interrupted export. Click **Open folder** on the completion toast to view the result in Windows Explorer.
+4. **Run export:** Click **Start export**. Auto-Sorter copies files into sanitized person/album subfolders, duplicates group photos into each selected participant's folder, resolves filename collisions (`_2`, `_3`), and skips photos that are already there if you run the export again (it keeps a small `.autosorter-export.json` file in the destination to do this quickly; it is safe to delete). Click **Open folder** on the completion toast to view the result in Windows Explorer.
 
 ### 6. Adjust Theme, Scan Speed & Data Location (`Settings`)
 - **Appearance:** Choose **Follow system**, **Light**, or **Dark**.

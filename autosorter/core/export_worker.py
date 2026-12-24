@@ -79,23 +79,19 @@ class ExportWorker(QThread):
         reporting and cancel checking.
         """
         try:
-            # Open a dedicated database connection for this thread
-            db_path = self._data_folder / "library.db"
-            db = Database(db_path)
-
-            # Run the export engine with our progress and cancel callbacks
-            result = export_library(
-                db=db,
-                export_root=self._export_root,
-                person_ids=self._person_ids,
-                include_group=self._include_group,
-                include_unknown=self._include_unknown,
-                include_docs=self._include_docs,
-                progress_callback=self._on_progress,
-                cancel_check=self._is_cancelled,
-            )
-
-            db.close()
+            # Open a dedicated database connection for this thread (closed even on failure)
+            with Database(self._data_folder / "library.db") as db:
+                # Run the export engine with our progress and cancel callbacks
+                result = export_library(
+                    db=db,
+                    export_root=self._export_root,
+                    person_ids=self._person_ids,
+                    include_group=self._include_group,
+                    include_unknown=self._include_unknown,
+                    include_docs=self._include_docs,
+                    progress_callback=self._on_progress,
+                    cancel_check=self._is_cancelled,
+                )
 
             # Add cancellation flag to the result
             result["cancelled"] = self._cancelled

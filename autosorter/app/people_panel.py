@@ -1470,11 +1470,13 @@ class PersonDetailPanel(QWidget):
                     include_unknown=False,
                     include_docs=False,
                 )
-            QMessageBox.information(
-                self,
-                "Export Complete",
-                f"Exported {res['files_copied']} photos of {name} to:\n{folder}",
-            )
+            message = f"Exported {res['files_copied']} photos of {name} to:\n{folder}"
+            if res["files_failed"]:
+                message += (
+                    f"\n\n{res['files_failed']} could not be copied. Close any program using "
+                    "them, then export again."
+                )
+            QMessageBox.information(self, "Export Complete", message)
         except Exception as e:
             QMessageBox.critical(self, "Export Error", str(e))
 

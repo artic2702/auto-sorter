@@ -26,17 +26,32 @@ into each participant's folder. Source files are NEVER modified or deleted.
 
 === SAFETY GUARANTEES ===
 1. Source files are opened read-only (shutil.copy2 reads + writes to dest).
-2. No source path is ever passed to os.remove, os.rename, or shutil.move.
-3. Export can be cancelled between any two files without corruption.
-4. Re-running export skips files that already exist at the destination
-   with matching size (resume support after interruption).
+2. No source path is ever passed to os.remove, os.replace, or shutil.move.
+3. Files are copied to a temporary name and renamed when complete, so an
+   interrupted export never leaves a damaged photo behind.
+4. Re-running export skips photos that are already at the destination
+   (see _place_file) and never overwrites an existing file.
+5. A photo that cannot be copied is reported; the rest are still exported.
 """
 
+import errno
+import hashlib
+import json
+import logging
+import os
 import shutil
+import stat
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from autosorter.core.db import Database
+
+log = logging.getLogger(__name__)
+
+MANIFEST_NAME = ".autosorter-export.json"
+GROUP_FOLDER = "Group Photos"
+UNKNOWN_FOLDER = "Unknown"
+DOCS_FOLDER = "Text & Documents"
 
 # Windows refuses to create files/folders named after legacy DOS devices (with or without an
 # extension), e.g. a person called "CON" or "nul".
@@ -120,6 +135,146 @@ def _unique_dest_path(dest_folder: Path, filename: str) -> Path:
         counter += 1
 
 
+def copy_file_atomic(src: Path, dest: Path) -> None:
+    """
+    Copy src to dest so that a file under its final name is always complete.
+
+    The bytes go to '<dest>.part' first and are renamed once the copy has finished. If the app is
+    killed or the disk fills up, only the .part file is affected, never a finished-looking photo.
+    """
+    part = dest.with_name(dest.name + ".part")
+    _discard(part)  # left over from an interrupted copy
+    try:
+        shutil.copy2(str(src), str(part))
+        os.replace(part, dest)
+    except BaseException:
+        try:
+            _discard(part)
+        except OSError:
+            log.warning("Could not remove partial copy %s", part)
+        raise
+
+
+def _discard(part: Path) -> None:
+    if part.exists():
+        os.chmod(part, stat.S_IWRITE)  # copies of read-only photos are read-only too
+        part.unlink()
+
+
+def _same_content(a: Path, b: Path) -> bool:
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        while True:
+            chunk = fa.read(1024 * 1024)
+            if chunk != fb.read(1024 * 1024):
+                return False
+            if not chunk:
+                return True
+
+
+class _ExportManifest:
+    """
+    Remembers which photo each exported file came from, so re-exporting is fast.
+
+    It is only a shortcut: without it (or if it is damaged) files are compared by content instead.
+    Keys are hashes, so an export handed to someone else does not reveal the original folders.
+    """
+
+    def __init__(self, export_root: Path) -> None:
+        self._path = export_root / MANIFEST_NAME
+        self._files: Dict[str, list] = {}
+        self._dirty = False
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            self._files = dict(raw["files"])
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError):
+            log.warning("Ignoring unreadable export manifest %s", self._path)
+
+    @staticmethod
+    def _key(folder: Path, src: Path, src_stat: os.stat_result) -> str:
+        ident = "|".join((
+            folder.name, os.path.normcase(str(src)),
+            str(src_stat.st_size), str(src_stat.st_mtime_ns),
+        ))
+        return hashlib.sha256(ident.encode("utf-8", "surrogatepass")).hexdigest()
+
+    def has(self, folder: Path, src: Path, src_stat: os.stat_result) -> bool:
+        """True if this exact photo is in folder and the exported copy is still as we left it."""
+        try:
+            name, size, mtime_ns = self._files[self._key(folder, src, src_stat)]
+            st = (folder / name).stat()
+        except (KeyError, ValueError, TypeError, OSError):
+            return False
+        return st.st_size == size and st.st_mtime_ns == mtime_ns
+
+    def record(self, src: Path, src_stat: os.stat_result, dest: Path) -> None:
+        st = dest.stat()
+        self._files[self._key(dest.parent, src, src_stat)] = [dest.name, st.st_size, st.st_mtime_ns]
+        self._dirty = True
+
+    def save(self) -> None:
+        if not self._dirty:
+            return
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps({"version": 1, "files": self._files}), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError:
+            log.warning("Could not save export manifest %s", self._path, exc_info=True)
+
+
+def _place_file(src: Path, folder: Path, manifest: _ExportManifest) -> bool:
+    """Make sure folder contains src. Returns True if it was copied, False if already there."""
+    src_stat = src.stat()
+    if manifest.has(folder, src, src_stat):
+        return False
+
+    # Same name does not mean same photo (two cameras both produce IMG_0001.jpg), and same size
+    # does not either (uncompressed RAW), so existing files are compared by content.
+    counter = 1
+    dest = folder / src.name
+    while dest.exists():
+        if dest.stat().st_size == src_stat.st_size and _same_content(src, dest):
+            manifest.record(src, src_stat, dest)
+            return False
+        counter += 1
+        dest = folder / f"{src.stem}_{counter}{src.suffix}"
+
+    copy_file_atomic(src, dest)
+    manifest.record(src, src_stat, dest)
+    return True
+
+
+def _person_folder_names(persons) -> Dict[int, str]:
+    """
+    Give every person their own folder, even when two people share a name ("Alex", "Alex (2)").
+
+    Pass ALL persons, not just the exported ones: names are handed out in id order, so a person
+    keeps the same folder whichever selection is exported.
+    """
+    used = {GROUP_FOLDER.casefold(), UNKNOWN_FOLDER.casefold(), DOCS_FOLDER.casefold()}
+    names: Dict[int, str] = {}
+    for p in sorted(persons, key=lambda p: p["id"]):
+        base = name = _safe_folder_name(p["display_name"])
+        n = 2
+        while name.casefold() in used:
+            name = f"{base} ({n})"
+            n += 1
+        used.add(name.casefold())
+        names[p["id"]] = name
+    return names
+
+
+def _stops_export(exc: OSError, export_root: Path) -> bool:
+    """True for problems every following file would hit too: disk full, destination gone."""
+    return (
+        exc.errno == errno.ENOSPC
+        or getattr(exc, "winerror", None) in (39, 112)  # ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+        or not export_root.is_dir()
+    )
+
+
 def export_library(
     db: Database,
     export_root: Path,
@@ -129,7 +284,7 @@ def export_library(
     include_docs: bool = True,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
-) -> Dict[str, int]:
+) -> Dict[str, Any]:
     """
     Export the photo library into organized person folders.
 
@@ -142,9 +297,8 @@ def export_library(
         db:                The database connection.
         export_root:       The root folder to export into (e.g., D:\\Export).
         person_ids:        Optional list of specific person database IDs to export.
-                           If None, ALL visible persons in the library are exported.
-                           If specified (e.g. [5] or [1, 7]), ONLY those chosen
-                           persons' folders will be created and exported.
+                           If None, ALL persons in the database are exported. People hidden in
+                           the UI are only known to the UI, so it must pass the ids it wants.
         include_group:     If True, also create a "Group Photos" folder.
         include_unknown:   If True, export photos with unknown faces.
         include_docs:      If True, export screenshots/documents.
@@ -152,181 +306,100 @@ def export_library(
         cancel_check:      Optional callback() -> bool. Return True to cancel.
 
     Returns:
-        Dict with counts: {"persons_exported", "files_copied", "files_skipped",
+        Dict with counts: {"persons_exported", "files_copied", "files_skipped", "files_failed",
                            "group_photos", "unknown_photos", "doc_photos"}
+        and "failed_files", the source paths that could not be copied.
+
+    Raises:
+        OSError: if the export cannot continue at all (disk full, destination unavailable).
 
     Safety:
         Source files are NEVER modified, moved, or deleted. Only copy operations.
     """
-    # Initialize result counters
-    result = {
+    result: Dict[str, Any] = {
         "persons_exported": 0,
         "files_copied": 0,
         "files_skipped": 0,
+        "files_failed": 0,
+        "failed_files": [],
         "group_photos": 0,
         "unknown_photos": 0,
         "doc_photos": 0,
     }
 
-    # Ensure the export root directory exists on disk
     export_root.mkdir(parents=True, exist_ok=True)
 
-    # ── Phase 1: Filter target persons and count total work for progress reporting ──
     all_persons = db.get_all_persons()
+    folder_names = _person_folder_names(all_persons)
+    wanted = None if person_ids is None else set(person_ids)
 
-    # If the user specified specific person IDs, filter the list down to only those people
-    if person_ids is not None:
-        target_ids = set(person_ids)
-        persons = [p for p in all_persons if p["id"] in target_ids]
-    else:
-        # Otherwise export all visible, non-merged persons
-        persons = all_persons
+    # Plan every folder first so the progress bar knows the total:
+    # (folder name, source paths, progress text, extra counter to increase per copied file)
+    plan: List[Tuple[str, List[str], str, Optional[str]]] = []
+    for p in all_persons:
+        if wanted is None or p["id"] in wanted:
+            name = folder_names[p["id"]]
+            paths = [img["path"] for img in db.get_images_for_person(p["id"])]
+            plan.append((name, paths, f"Exporting {name}…", None))
+    person_folder_count = len(plan)
 
-    total_work = 0
+    if include_group:
+        paths = [img["path"] for img in db.get_group_photos()]
+        plan.append((GROUP_FOLDER, paths, "Exporting Group Photos…", "group_photos"))
+    if include_unknown:
+        # One photo can hold several unknown faces; dict.fromkeys drops the repeats
+        paths = list(dict.fromkeys(f["image_path"] for f in db.get_unknown_faces()))
+        plan.append((UNKNOWN_FOLDER, paths, "Exporting Unknown…", "unknown_photos"))
+    if include_docs:
+        paths = [img["path"] for img in db.get_text_and_docs()]
+        plan.append((DOCS_FOLDER, paths, "Exporting Documents…", "doc_photos"))
 
-    # Pre-fetch image lists per person to count total files for the progress bar
-    person_images: Dict[int, list] = {}
-    for p in persons:
-        # Query all images that contain at least one face of this person
-        imgs = db.get_images_for_person(p["id"])
-        person_images[p["id"]] = imgs
-        total_work += len(imgs)
-
-    # Add counts for optional smart albums
-    group_images = db.get_group_photos() if include_group else []
-    unknown_faces = db.get_unknown_faces() if include_unknown else []
-    doc_images = db.get_text_and_docs() if include_docs else []
-    total_work += len(group_images) + len(unknown_faces) + len(doc_images)
-
+    total_work = sum(len(paths) for _name, paths, _detail, _counter in plan)
     done = 0
+    cancelled = cancel_check or (lambda: False)
+    manifest = _ExportManifest(export_root)
 
-    # ── Phase 2: Export each target person's photos ──
-    for p in persons:
-        # Check for user cancellation between persons
-        if cancel_check and cancel_check():
-            break
-
-        # Create a safe, sanitized folder name on Windows (no forbidden chars like \ / : * ? " < > |)
-        folder_name = _safe_folder_name(p["display_name"])
-        person_folder = export_root / folder_name
-        person_folder.mkdir(parents=True, exist_ok=True)
-
-        imgs = person_images[p["id"]]
-        for img in imgs:
-            if cancel_check and cancel_check():
+    try:
+        for index, (name, paths, detail, counter) in enumerate(plan):
+            if cancelled():
                 break
+            is_person = index < person_folder_count
+            if not paths and not is_person:
+                continue  # no empty "Group Photos" etc. folders
 
-            src = Path(img["path"])
-            if not src.is_file():
+            folder = export_root / name
+            folder.mkdir(parents=True, exist_ok=True)
+
+            for path in paths:
+                if cancelled():
+                    break
                 done += 1
-                continue
+                src = Path(path)
+                if not src.is_file():
+                    continue
 
-            # Resume support: check if the file was already exported
-            # (same filename and same size in the destination folder)
-            candidate = person_folder / src.name
-            if candidate.exists() and candidate.stat().st_size == src.stat().st_size:
-                result["files_skipped"] += 1
-            else:
-                dest = _unique_dest_path(person_folder, src.name)
-                shutil.copy2(str(src), str(dest))
-                result["files_copied"] += 1
+                try:
+                    copied = _place_file(src, folder, manifest)
+                except OSError as e:
+                    if _stops_export(e, export_root):
+                        raise
+                    log.warning("Could not export %s", src, exc_info=True)
+                    result["files_failed"] += 1
+                    result["failed_files"].append(str(src))
+                else:
+                    if copied:
+                        result["files_copied"] += 1
+                        if counter:
+                            result[counter] += 1
+                    else:
+                        result["files_skipped"] += 1
 
-            done += 1
-            if progress_callback:
-                progress_callback(done, total_work, f"Exporting {folder_name}…")
+                if progress_callback:
+                    progress_callback(done, total_work, detail)
 
-        result["persons_exported"] += 1
-
-    # ── Phase 3: Export Group Photos album ──
-    if include_group and group_images:
-        group_folder = export_root / "Group Photos"
-        group_folder.mkdir(parents=True, exist_ok=True)
-
-        for img in group_images:
-            if cancel_check and cancel_check():
-                break
-
-            src = Path(img["path"])
-            if not src.is_file():
-                done += 1
-                continue
-
-            dest = group_folder / src.name
-            if dest.exists() and dest.stat().st_size == src.stat().st_size:
-                result["files_skipped"] += 1
-            else:
-                dest = _unique_dest_path(group_folder, src.name)
-                shutil.copy2(str(src), str(dest))
-                result["group_photos"] += 1
-                result["files_copied"] += 1
-
-            done += 1
-            if progress_callback:
-                progress_callback(done, total_work, "Exporting Group Photos…")
-
-    # ── Phase 4: Export Unknown faces (by their source images) ──
-    if include_unknown and unknown_faces:
-        unknown_folder = export_root / "Unknown"
-        unknown_folder.mkdir(parents=True, exist_ok=True)
-
-        # Deduplicate by image_id — multiple unknown faces in the same image
-        # should only copy the image once
-        seen_image_ids: Set[int] = set()
-
-        for face in unknown_faces:
-            if cancel_check and cancel_check():
-                break
-
-            img_id = face["image_id"]
-            if img_id in seen_image_ids:
-                done += 1
-                continue
-            seen_image_ids.add(img_id)
-
-            src_path = face["image_path"]
-            if not src_path or not Path(src_path).is_file():
-                done += 1
-                continue
-
-            src = Path(src_path)
-            dest = unknown_folder / src.name
-            if dest.exists() and dest.stat().st_size == src.stat().st_size:
-                result["files_skipped"] += 1
-            else:
-                dest = _unique_dest_path(unknown_folder, src.name)
-                shutil.copy2(str(src), str(dest))
-                result["unknown_photos"] += 1
-                result["files_copied"] += 1
-
-            done += 1
-            if progress_callback:
-                progress_callback(done, total_work, "Exporting Unknown…")
-
-    # ── Phase 5: Export Text & Documents ──
-    if include_docs and doc_images:
-        docs_folder = export_root / "Text & Documents"
-        docs_folder.mkdir(parents=True, exist_ok=True)
-
-        for img in doc_images:
-            if cancel_check and cancel_check():
-                break
-
-            src = Path(img["path"])
-            if not src.is_file():
-                done += 1
-                continue
-
-            dest = docs_folder / src.name
-            if dest.exists() and dest.stat().st_size == src.stat().st_size:
-                result["files_skipped"] += 1
-            else:
-                dest = _unique_dest_path(docs_folder, src.name)
-                shutil.copy2(str(src), str(dest))
-                result["doc_photos"] += 1
-                result["files_copied"] += 1
-
-            done += 1
-            if progress_callback:
-                progress_callback(done, total_work, "Exporting Documents…")
+            if is_person:
+                result["persons_exported"] += 1
+    finally:
+        manifest.save()
 
     return result
