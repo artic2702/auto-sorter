@@ -71,6 +71,9 @@ def _prune_retired_workers() -> None:
             w.deleteLater()
 
 
+# How often the counts are re-read during a scan. Each refresh runs on the UI thread.
+_LIVE_REFRESH_SECONDS = 2.0
+
 _STAGE_TITLES = {
     1: "Scanning photos",
     2: "Detecting faces",
@@ -765,38 +768,14 @@ class MainWindow(QMainWindow):
             from autosorter.core.db import Database
 
             with Database(db_path) as db:
-                state = db.get_pipeline_state()
-                all_images = db.get_all_images_with_thumbs()
-                all_persons = db.get_all_persons()
-                face_ids_map = (
-                    db.get_person_face_ids_map()
-                    if self._collections.list_hidden_people()
-                    else None
-                )
-                visible_persons, _hidden = self._collections.filter_visible_persons(
-                    all_persons, face_ids_map
-                )
-
-                smart_count = 0
-                if db.get_group_photos():
-                    smart_count += 1
-                if db.get_unknown_faces():
-                    smart_count += 1
-                if db.get_text_and_docs():
-                    smart_count += 1
-                album_count = smart_count + len(self._collections.list_albums())
-                fav_count = self._collections.favorite_count(all_images)
-
-            state["visible_persons"] = len(visible_persons)
+                state, counts = self._read_library_counts(db)
+                counts["favorites"] = 0
+                if self._collections.favorite_count():  # loading every photo is only needed then
+                    counts["favorites"] = self._collections.favorite_count(
+                        db.get_all_images_with_thumbs()
+                    )
             self._library_state = state
-            self._update_sidebar_counts(
-                {
-                    "photos": state.get("total", len(all_images)),
-                    "people": len(visible_persons),
-                    "albums": album_count,
-                    "favorites": fav_count,
-                }
-            )
+            self._update_sidebar_counts(counts)
         except Exception:
             log.exception("Failed to read library state")
             self._library_state = {}
@@ -804,11 +783,28 @@ class MainWindow(QMainWindow):
 
         self._refresh_current_page()
 
+    def _read_library_counts(self, db: Any) -> tuple[Dict[str, Any], Dict[str, int]]:
+        """Return (library state, sidebar counts without favorites) using cheap queries only."""
+        state = db.get_pipeline_state()
+        face_ids_map = (
+            db.get_person_face_ids_map() if self._collections.list_hidden_people() else None
+        )
+        visible_persons, _hidden = self._collections.filter_visible_persons(
+            db.get_all_persons(), face_ids_map
+        )
+        state["visible_persons"] = len(visible_persons)
+        return state, {
+            "photos": state["total"],
+            "people": len(visible_persons),
+            "albums": db.count_smart_albums() + len(self._collections.list_albums()),
+        }
+
     def _update_sidebar_counts(self, counts: Optional[Dict[str, int]]) -> None:
+        """Show counts, leaving rows that are not in it as they are. None clears all of them."""
         for key in ("photos", "people", "albums", "favorites"):
             row = self._nav_rows.get(key)
-            if row is not None:
-                row.set_count(counts.get(key) if counts else None)
+            if row is not None and (counts is None or key in counts):
+                row.set_count(counts[key] if counts else None)
 
     def _refresh_current_page(self) -> None:
         page = self._pages.get(self._current_page_key)
@@ -1033,7 +1029,7 @@ class MainWindow(QMainWindow):
         if self._data_folder is None:
             return
         now = time.monotonic()
-        if not force and (now - self._last_live_refresh) < 0.5:
+        if not force and (now - self._last_live_refresh) < _LIVE_REFRESH_SECONDS:
             return
         db_path = self._data_folder / "library.db"
         if not db_path.is_file():
@@ -1043,40 +1039,14 @@ class MainWindow(QMainWindow):
             from autosorter.core.db import Database
 
             with Database(db_path) as db:
-                state = db.get_pipeline_state()
-                all_images = db.get_all_images_with_thumbs()
-                all_persons = db.get_all_persons()
-                face_ids_map = (
-                    db.get_person_face_ids_map()
-                    if self._collections.list_hidden_people()
-                    else None
-                )
-                visible_persons, _ = self._collections.filter_visible_persons(
-                    all_persons, face_ids_map
-                )
-                smart_count = (
-                    (1 if db.get_group_photos() else 0)
-                    + (1 if db.get_unknown_faces() else 0)
-                    + (1 if db.get_text_and_docs() else 0)
-                )
-                album_count = smart_count + len(self._collections.list_albums())
-                fav_count = self._collections.favorite_count(all_images)
-
-            state["visible_persons"] = len(visible_persons)
+                state, counts = self._read_library_counts(db)
             self._library_state = state
-            self._update_sidebar_counts(
-                {
-                    "photos": state.get("total", 0),
-                    "people": len(visible_persons),
-                    "albums": album_count,
-                    "favorites": fav_count,
-                }
-            )
+            self._update_sidebar_counts(counts)  # scanning does not change favorites
             home = self._pages.get("home")
             if home is not None and hasattr(home, "update_live_summary"):
                 home.update_live_summary()
         except Exception:
-            pass
+            log.warning("Could not refresh live counts", exc_info=True)
 
     def _format_eta(self, done: int, total: int) -> str:
         if total <= 0 or done < 3:

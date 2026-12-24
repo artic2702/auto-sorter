@@ -1655,6 +1655,31 @@ class Database:
         )
         return cursor.fetchall()
 
+    def count_smart_albums(self) -> int:
+        """How many of Group Photos, Unassigned Faces and Text & Documents have content.
+
+        Same conditions as get_group_photos, get_unknown_faces and get_text_and_docs, but stops
+        at the first match instead of loading every row.
+        """
+        return self._conn.execute(
+            """
+            SELECT
+                EXISTS (
+                    SELECT 1 FROM faces f JOIN images i ON f.image_id = i.id
+                    WHERE f.person_id IS NOT NULL AND i.status = 'processed'
+                    GROUP BY f.image_id HAVING COUNT(DISTINCT f.person_id) >= 2
+                )
+                + EXISTS (
+                    SELECT 1 FROM faces f JOIN images i ON f.image_id = i.id
+                    WHERE f.embedding IS NOT NULL AND f.person_id IS NULL
+                      AND f.det_score > 0 AND i.status = 'processed'
+                )
+                + EXISTS (
+                    SELECT 1 FROM images WHERE doc_score >= 0.5 AND status = 'processed'
+                )
+            """
+        ).fetchone()[0]
+
     def update_doc_score(self, image_id: int, score: float) -> None:
         """
         Set the document/screenshot classification score for an image.
