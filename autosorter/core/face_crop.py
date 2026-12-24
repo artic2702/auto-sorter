@@ -148,56 +148,6 @@ def align_face(
     return aligned
 
 
-def crop_face_thumb(
-    image: np.ndarray,
-    bbox: Tuple[int, int, int, int],
-    padding: float = 0.3,
-) -> Optional[np.ndarray]:
-    """
-    Crop a face region from the image with some padding for context.
-
-    Unlike align_face(), this just does a simple rectangular crop with
-    extra margin around the face. Used for face thumbnail display.
-
-    Args:
-        image:   The full original image.
-        bbox:    (x, y, w, h) bounding box from YuNet.
-        padding: How much extra space around the face (0.3 = 30%).
-                 This shows some hair, neck, and background for context.
-
-    Returns:
-        The cropped face region, or None if the bbox is invalid.
-
-    Example with padding=0.3:
-        Original bbox: (100, 50, 80, 100)
-        Padding: 80 * 0.3 = 24 horizontal, 100 * 0.3 = 30 vertical
-        Final crop: (76, 20, 128, 160) — bigger rectangle, centered
-    """
-    if image is None:
-        return None
-
-    h, w = image.shape[:2]
-    x, y, bw, bh = bbox
-
-    # Calculate padding in pixels
-    pad_w = int(bw * padding)
-    pad_h = int(bh * padding)
-
-    # Expand the bounding box by padding, but clamp to image boundaries
-    x1 = max(0, x - pad_w)
-    y1 = max(0, y - pad_h)
-    x2 = min(w, x + bw + pad_w)
-    y2 = min(h, y + bh + pad_h)
-
-    # Crop (numpy slicing: [rows, columns] = [y:y+h, x:x+w])
-    crop = image[y1:y2, x1:x2]
-
-    if crop.size == 0:
-        return None
-
-    return crop
-
-
 def save_face_thumb(
     face_crop: np.ndarray,
     face_thumbs_dir: Path,

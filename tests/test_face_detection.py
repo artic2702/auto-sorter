@@ -14,7 +14,7 @@ import numpy as np
 
 from autosorter.core.db import Database
 from autosorter.core.face_detect import DetectedFace, FaceDetector
-from autosorter.core.face_crop import align_face, crop_face_thumb, ALIGNED_FACE_SIZE
+from autosorter.core.face_crop import align_face, ALIGNED_FACE_SIZE
 
 
 # ──────────────────────────────────────────────────────────
@@ -298,23 +298,3 @@ class TestFaceCrop:
         img = np.zeros((400, 400, 3), dtype=np.uint8)
         assert align_face(img, None) is None
         assert align_face(img, []) is None
-
-    def test_crop_face_thumb(self):
-        """crop_face_thumb extracts a region from the image."""
-        img = np.ones((400, 400, 3), dtype=np.uint8) * 128
-        crop = crop_face_thumb(img, (100, 50, 80, 100), padding=0.3)
-        assert crop is not None
-        assert crop.shape[0] > 0  # has height
-        assert crop.shape[1] > 0  # has width
-
-    def test_crop_face_thumb_clamped(self):
-        """crop_face_thumb clamps to image boundaries."""
-        img = np.ones((100, 100, 3), dtype=np.uint8) * 128
-        # Face near the edge — padding would go out of bounds
-        crop = crop_face_thumb(img, (80, 80, 30, 30), padding=0.5)
-        assert crop is not None
-        # Result should be within image bounds (no crash)
-
-    def test_crop_face_thumb_none_image(self):
-        """crop_face_thumb returns None for None input."""
-        assert crop_face_thumb(None, (0, 0, 50, 50)) is None

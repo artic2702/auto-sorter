@@ -78,7 +78,7 @@ class TestSpecConfiguration:
         pkg_dir = REPO_ROOT / "autosorter"
         expected = []
         for py_file in sorted(pkg_dir.rglob("*.py")):
-            if py_file.name in ("__init__.py", "__main__.py", "scan_worker.py"):
+            if py_file.name in ("__init__.py", "__main__.py"):
                 continue
             rel = py_file.relative_to(REPO_ROOT).with_suffix("")
             expected.append(".".join(rel.parts))

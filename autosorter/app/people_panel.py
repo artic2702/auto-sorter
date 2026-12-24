@@ -1299,11 +1299,6 @@ class PersonDetailPanel(QWidget):
         self._bind_person(person, faces)
         self.changed.emit()
 
-    def _on_face_double_clicked(self, index: QModelIndex) -> None:
-        face = index.data(Qt.ItemDataRole.UserRole)
-        if face is not None:
-            self._open_full_photo(face["id"])
-
     def _show_face_menu(self, pos) -> None:
         idx = self._face_view.indexAt(pos)
         if not idx.isValid():

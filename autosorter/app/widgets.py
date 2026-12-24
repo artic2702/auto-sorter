@@ -93,9 +93,6 @@ class AvatarLabel(QLabel):
     def _on_theme_changed(self, _tokens: ThemeTokens) -> None:
         self.set_person(self._thumb_path, self._display_name)
 
-    def set_image_path(self, thumb_path: Optional[str], display_name: str = "") -> None:
-        self.set_person(thumb_path, display_name)
-
     def set_person(self, thumb_path: Optional[str], display_name: str = "") -> None:
         self._thumb_path = thumb_path
         self._display_name = display_name
@@ -245,9 +242,6 @@ class PageHeader(QWidget):
         self._layout.addWidget(self.count_lbl, alignment=Qt.AlignmentFlag.AlignBaseline)
 
         self._layout.addStretch(1)
-
-    def set_title(self, text: str) -> None:
-        self.title_lbl.setText(text)
 
     def set_count(self, text: str) -> None:
         self.count_lbl.setText(text)

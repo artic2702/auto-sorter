@@ -686,6 +686,3 @@ class SimilarPanel(QWidget):
         self._apply_theme(t)
         for chip in self._picker_chips:
             chip.set_selected(chip._face_id == self._query_face_id)
-
-    def _relayout_on_show(self) -> None:
-        self._update_picker_arrows()

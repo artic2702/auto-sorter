@@ -23,7 +23,6 @@ This is critical because our UI thread reads from the DB while the scanner write
 """
 
 import contextlib
-from enum import Enum
 import os
 import sqlite3
 from pathlib import Path
@@ -32,18 +31,6 @@ from typing import Iterable, Optional
 import numpy as np
 
 from autosorter.core.face_embed import FaceRecognizer
-
-
-class ImageStatus(str, Enum):
-    PENDING = "pending"
-    PROCESSED = "processed"
-    ERROR = "error"
-    MISSING = "missing"
-
-
-class AssignSource(str, Enum):
-    AUTO = "auto"
-    USER = "user"
 
 
 # The SQL statements that create our tables.
@@ -1086,30 +1073,6 @@ class Database:
             """
         )
         return cursor.fetchone()[0]
-
-    def iter_unassigned_faces(self):
-        """
-        Yield faces that need clustering: have embeddings but no person.
-
-        Ordered by QUALITY DESCENDING — best faces first. This is critical
-        because high-quality faces make better cluster seeds (more reliable
-        centroids). Processing the best faces first means clusters start
-        with strong anchors.
-        """
-        cursor = self._conn.execute(
-            """
-            SELECT * FROM faces
-            WHERE embedding IS NOT NULL
-              AND person_id IS NULL
-              AND det_score > 0
-            ORDER BY quality DESC
-            """
-        )
-        while True:
-            row = cursor.fetchone()
-            if row is None:
-                break
-            yield row
 
     def get_next_person_number(self) -> int:
         row = self._conn.execute(
