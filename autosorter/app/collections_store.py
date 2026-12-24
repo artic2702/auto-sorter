@@ -11,6 +11,8 @@ Design constraints:
 - Writes atomically (temp file in same directory + fsync + os.replace).
 - Keys photos by stable SHA-256 hash when present, with normalized path fallback.
 - Tolerates moved or deleted photos gracefully.
+- Never overwrites a file it could not read: a damaged file is set aside and the previous
+  version (.bak) is used instead.
 - Tracks both person_id and associated face_ids for Hidden People so hiding
   survives unprotected re-clustering on re-scan (when person IDs are recreated).
 """
@@ -20,6 +22,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -55,6 +59,8 @@ class CollectionsStore:
         self._albums: Dict[str, Dict[str, Any]] = {}     # album_id -> {id, name, items: {key: {sha256, path}}}
         self._hidden_people: Dict[str, Dict[str, Any]] = {}  # str(person_id) -> {person_id, display_name, face_ids}
         self._next_album_seq = 1
+        self._unreadable = False  # the file on disk could not be read and is still in place
+        self.load_warning: Optional[str] = None  # tell the user after loading, if set
         if data_folder is not None:
             self.load()
 
@@ -64,6 +70,8 @@ class CollectionsStore:
         self._albums.clear()
         self._hidden_people.clear()
         self._next_album_seq = 1
+        self._unreadable = False
+        self.load_warning = None
         if data_folder is not None:
             self.load()
 
@@ -82,20 +90,63 @@ class CollectionsStore:
         if path is None or not path.is_file():
             return
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                return
-            self._favorites = dict(raw.get("favorites", {}))
-            self._albums = dict(raw.get("albums", {}))
-            self._hidden_people = dict(raw.get("hidden_people", {}))
-            self._next_album_seq = int(raw.get("next_album_seq", len(self._albums) + 1))
+            self._read(path)
+            return
         except Exception:
-            log.exception("Failed to read %s; starting with empty UI collections", path)
+            log.exception("Failed to read %s", path)
+
+        self._unreadable = True
+        self._set_unreadable_aside(path)
+        try:
+            self._read(self._backup_path(path))
+        except Exception:
+            log.exception("No usable backup of %s; starting with empty UI collections", path)
+            self.load_warning = (
+                "Your favorites, albums and hidden people could not be read. "
+                "The damaged file was kept in the data folder."
+            )
+        else:
+            self.load_warning = (
+                "Your favorites and albums file was damaged. The previous version was restored, "
+                "so your last change may be missing."
+            )
+
+    def _read(self, path: Path) -> None:
+        """Load collections from path. Raises, leaving the current state alone, if it is invalid."""
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("collections file is not a JSON object")
+        favorites = dict(raw.get("favorites", {}))
+        albums = dict(raw.get("albums", {}))
+        hidden_people = dict(raw.get("hidden_people", {}))
+        next_album_seq = int(raw.get("next_album_seq", len(albums) + 1))
+        self._favorites = favorites
+        self._albums = albums
+        self._hidden_people = hidden_people
+        self._next_album_seq = next_album_seq
+
+    @staticmethod
+    def _backup_path(path: Path) -> Path:
+        return path.with_suffix(".json.bak")
+
+    def _set_unreadable_aside(self, path: Path) -> None:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        try:
+            os.replace(path, path.with_name(f"{path.stem}.corrupt-{stamp}.json"))
+            self._unreadable = False
+        except OSError:
+            log.exception("Could not set aside unreadable %s", path)
 
     def save(self) -> None:
         path = self.store_path
         if path is None:
             return
+        if self._unreadable:
+            # e.g. locked by another program when we loaded it: its content is still unknown
+            self._set_unreadable_aside(path)
+            if self._unreadable:
+                log.error("Not saving collections: %s could not be read or moved", path)
+                return
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": SCHEMA_VERSION,
@@ -110,6 +161,8 @@ class CollectionsStore:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        if path.is_file():
+            shutil.copy2(path, self._backup_path(path))
         os.replace(tmp_path, path)
 
     # ------------------------------------------------------------------

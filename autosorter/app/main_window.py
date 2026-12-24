@@ -677,6 +677,7 @@ class MainWindow(QMainWindow):
         self._update_nav_enabled()
         self._reset_views()
         self._update_library_summary()
+        self._show_collections_warning()
 
     def _pick_data_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select data storage folder")
@@ -689,6 +690,11 @@ class MainWindow(QMainWindow):
         self._collections.set_data_folder(self._data_folder)
         self._reset_views()
         self._update_library_summary()
+        self._show_collections_warning()
+
+    def _show_collections_warning(self) -> None:
+        if self._collections.load_warning:
+            self.show_toast(self._collections.load_warning, kind="error", duration_ms=10000)
 
     def _reset_views(self) -> None:
         for viewer in list(self._viewers):
