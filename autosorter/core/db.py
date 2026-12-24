@@ -223,7 +223,15 @@ def _m3_persons_cover_is_user_set(conn: sqlite3.Connection) -> None:
     if "cover_is_user_set" not in cols:
         conn.execute("ALTER TABLE persons ADD COLUMN cover_is_user_set INTEGER NOT NULL DEFAULT 0")
 
-_MIGRATIONS = [_m2_images_error_count, _m3_persons_cover_is_user_set]  # -> versions 2, 3
+def _m4_images_sha256_index(conn: sqlite3.Connection) -> None:
+    # Every new photo is looked up by hash to see whether it is a moved one (reattach_by_hash)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_images_sha256 ON images(sha256, status)")
+
+_MIGRATIONS = [  # -> versions 2, 3, 4
+    _m2_images_error_count,
+    _m3_persons_cover_is_user_set,
+    _m4_images_sha256_index,
+]
 _LATEST_SCHEMA = 1 + len(_MIGRATIONS)
 
 
