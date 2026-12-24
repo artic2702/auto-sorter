@@ -183,7 +183,7 @@ class EmptyStateWidget(QWidget):
         self._msg_lbl.setMaximumWidth(max_text_width)
         outer.addWidget(self._msg_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        self._action_btn = QPushButton(action_text or "")
+        self._action_btn = QPushButton(action_text or "", self)  # without a parent it opens as a window
         self._action_btn.setProperty("variant", "primary")
         self._action_btn.setVisible(bool(action_text))
         self._action_btn.clicked.connect(self.action_triggered.emit)
@@ -239,7 +239,7 @@ class PageHeader(QWidget):
         self.title_lbl.setProperty("role", "pageTitle")
         self._layout.addWidget(self.title_lbl, alignment=Qt.AlignmentFlag.AlignBaseline)
 
-        self.count_lbl = QLabel(count_text)
+        self.count_lbl = QLabel(count_text, self)
         self.count_lbl.setProperty("role", "caption")
         self.count_lbl.setVisible(bool(count_text))
         self._layout.addWidget(self.count_lbl, alignment=Qt.AlignmentFlag.AlignBaseline)
