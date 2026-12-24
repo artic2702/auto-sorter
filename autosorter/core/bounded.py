@@ -9,14 +9,20 @@ def run_bounded(
     *,
     max_inflight: int,
     should_cancel: Callable[[], bool] = lambda: False,
+    is_overloaded: Callable[[], bool] = lambda: False,
 ) -> Iterator[Tuple[Any, Any, BaseException | None]]:
-    """Yield (item, result, error) in COMPLETION order, never more than max_inflight pending."""
+    """Yield (item, result, error) in COMPLETION order, never more than max_inflight pending.
+
+    While is_overloaded() is true, only a quarter as many are kept pending.
+    """
     it = iter(items)
     pending: dict = {}
     exhausted = False
     try:
         while True:
-            while not exhausted and not should_cancel() and len(pending) < max_inflight:
+            while not exhausted and not should_cancel() and len(pending) < (
+                max(1, max_inflight // 4) if is_overloaded() else max_inflight
+            ):
                 try:
                     item = next(it)
                 except StopIteration:

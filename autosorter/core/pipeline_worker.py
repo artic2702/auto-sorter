@@ -78,13 +78,6 @@ from autosorter.core.thumbnailer import (
 # NOTE: currently unused -- Stage 2 commits once per image (one transaction each) instead.
 _BATCH_COMMIT_SIZE = 20
 
-# How often to check memory pressure (every N images in Stage 2)
-_MEMORY_CHECK_INTERVAL = 10
-
-# Sleep time when memory pressure is detected (seconds)
-_MEMORY_BACKPRESSURE_SLEEP = 0.5
-
-
 _FOLDER_UNAVAILABLE = (
     "the photo folder can't be opened. Check that the drive is connected, then scan again."
 )
@@ -254,6 +247,7 @@ class PipelineWorker(QThread):
             fn,
             max_inflight=self._pool_size(len(rows)) * 2,
             should_cancel=lambda: self._cancel,
+            is_overloaded=is_memory_pressure,
         )
 
     # ──────────────────────────────────────────────────────────────────
@@ -382,7 +376,8 @@ class PipelineWorker(QThread):
         CPU-heavy work. This thread is the ONLY writer to SQLite, and writes one
         image per transaction, so a crash can never leave a half-saved image.
         Work is submitted through a sliding window (run_bounded), so a slow
-        image never stalls the other workers and RAM stays bounded.
+        image never stalls the other workers. Fewer images are processed at the
+        same time while memory use is above the limit (see perf.memory_limit).
         """
         self.stage_changed.emit("Detecting faces", 2, self.TOTAL_STAGES)
         if not self._rescore_legacy_doc_scores(db):
@@ -456,8 +451,6 @@ class PipelineWorker(QThread):
                     f"Faces: {done}/{total} images ({total_faces} faces, "
                     f"{total_embedded} embeddings) - {n_workers} worker(s)",
                 )
-                if done % _MEMORY_CHECK_INTERVAL == 0 and is_memory_pressure():
-                    time.sleep(_MEMORY_BACKPRESSURE_SLEEP)
 
         summary["faces_detected"] += total_faces
         summary["faces_embedded"] += total_embedded

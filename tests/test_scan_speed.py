@@ -10,6 +10,7 @@ from PIL import Image
 
 import autosorter.core.pipeline_worker as pw
 from autosorter.core import scanner
+from autosorter.core.bounded import run_bounded
 from autosorter.core.db import Database
 from autosorter.core.thumbnailer import _read_image_safe, generate_thumbnail
 
@@ -114,3 +115,22 @@ def test_progress_is_not_reported_for_every_file(tmp_path):
     with Database(tmp_path / "data" / "library.db") as db:
         worker._run_scan_stage(db, {"errors": 0, "files_reattached": 0})
     assert 1 <= sum(t.startswith("Discovering") for t in seen) < 30
+
+
+def test_fewer_items_are_pending_while_overloaded():
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock, active, peak = threading.Lock(), [0], [0]
+    gate = threading.Event()
+
+    def work(_):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        gate.wait(0.01)
+        with lock:
+            active[0] -= 1
+
+    with ThreadPoolExecutor(8) as ex:
+        done = list(run_bounded(ex, range(30), work, max_inflight=8, is_overloaded=lambda: True))
+    assert len(done) == 30 and peak[0] <= 2

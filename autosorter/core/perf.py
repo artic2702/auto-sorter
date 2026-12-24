@@ -4,7 +4,7 @@ Performance utilities for Auto-Sorter.
 === WHAT IS THIS FILE? (M8) ===
 This module provides low-level performance controls:
 1. Thread priority — set below-normal so worker threads yield to the UI thread
-2. RSS monitoring — track memory usage to enforce the 1.5 GB cap
+2. RSS monitoring — keep memory usage within a quarter of the installed memory
 3. Worker count — calculate thread counts for the speed dial
 
 === WHY BELOW-NORMAL THREAD PRIORITY? ===
@@ -15,10 +15,9 @@ Worker threads run at full speed when idle, but yield immediately to the UI
 thread and other interactive applications.
 
 === WHY RSS MONITORING? ===
-The plan guarantees RAM < 1.5 GB. Without monitoring, a 4-worker thread
-pool processing 8000×6000 images could spike to 3+ GB. We sample RSS
-periodically and apply backpressure (pause the producer queue) if it
-exceeds our soft limit.
+Each worker holds a whole decoded photo, so 16 workers can need several GB. Scans aim
+to stay within a quarter of the installed memory: the number of workers is chosen to
+fit, and if memory use still goes over it, fewer photos are processed at the same time.
 """
 
 from enum import Enum
@@ -64,21 +63,17 @@ def worker_count_for_mode(mode: SpeedMode) -> int:
     Returns:
         Number of worker threads to use.
 
-    Examples (on an 8-core machine):
+    Examples (on an 8-core machine with 16 GB of memory):
         QUIET  → 1 worker
         NORMAL → 4 workers (8 // 2)
         FAST   → 8 workers
+    With 4 GB of memory at most 3 workers are used, whatever the number of cores.
     """
-    cpus = get_cpu_count()
-
     if mode == SpeedMode.QUIET:
         return 1
-    elif mode == SpeedMode.NORMAL:
-        return max(1, cpus // 2)
-    elif mode == SpeedMode.FAST:
-        return max(1, cpus)
-    else:
-        return max(1, cpus // 2)
+    cpus = get_cpu_count()
+    wanted = cpus if mode == SpeedMode.FAST else cpus // 2
+    return max(1, min(wanted, memory_limit() // _BYTES_PER_WORKER))
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -115,10 +110,38 @@ def set_current_thread_below_normal() -> bool:
         return False
 
 
-MEMORY_SOFT_LIMIT = int(1.2 * 1024 * 1024 * 1024)
+# Rough memory use of one worker while it detects faces in a 24-megapixel photo
+_BYTES_PER_WORKER = 300 * 1024 * 1024
 
-# Hard memory limit (1.5 GB — absolute cap)
-MEMORY_HARD_LIMIT = int(1.5 * 1024 * 1024 * 1024)
+
+def get_total_ram_bytes() -> int:
+    """Installed memory in bytes, or 0 if unknown."""
+    if sys.platform != "win32":
+        try:
+            return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        except (OSError, ValueError):
+            return 0
+    import ctypes
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+            (name, ctypes.c_ulonglong)
+            for name in (
+                "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual",
+            )
+        ]
+
+    status = MEMORYSTATUSEX()
+    status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
+        return 0
+    return int(status.ullTotalPhys)
+
+
+def memory_limit() -> int:
+    """How much memory a scan should use at most: a quarter of what the PC has."""
+    return (get_total_ram_bytes() or 4 * 1024 ** 3) // 4
 
 
 def get_rss_bytes() -> int:
@@ -186,13 +209,5 @@ def get_rss_bytes() -> int:
 
 
 def is_memory_pressure() -> bool:
-    """
-    Check if we're approaching the memory limit.
-
-    Returns True if RSS exceeds the soft limit (1.2 GB), signaling
-    that the producer should pause and let workers drain their queues.
-    """
-    rss = get_rss_bytes()
-    if rss == 0:
-        return False  # Can't measure → assume OK
-    return rss > MEMORY_SOFT_LIMIT
+    """True if the app uses more than memory_limit(), so fewer photos should be processed at once."""
+    return get_rss_bytes() > memory_limit()  # 0 = can't measure -> assume OK

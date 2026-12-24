@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+import pytest
 
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
@@ -25,13 +26,15 @@ from autosorter.core.perf import (
     worker_count_for_mode,
     set_current_thread_below_normal,
     get_rss_bytes,
+    get_total_ram_bytes,
     is_memory_pressure,
-    MEMORY_SOFT_LIMIT,
-    MEMORY_HARD_LIMIT,
+    memory_limit,
 )
 from autosorter.core.pipeline_worker import PipelineWorker, _detect_one_image
 from autosorter.core.thumbnailer import _read_image_safe
 
+
+GB = 1024 ** 3
 
 # ──────────────────────────────────────────────────────────────────────
 # Helpers
@@ -57,8 +60,21 @@ def _random_embedding() -> bytes:
 # 1. Speed Dial Tests
 # ══════════════════════════════════════════════════════════════════════
 
+@pytest.fixture(autouse=True)
+def _plenty_of_memory(monkeypatch):
+    """The number of workers must not depend on the computer that runs the tests."""
+    monkeypatch.setattr("autosorter.core.perf.get_total_ram_bytes", lambda: 64 * GB)
+
+
 class TestSpeedDial:
     """Tests for SpeedDial mode calculations and worker allocations."""
+
+    @pytest.mark.parametrize("ram_gb, workers", [(2, 1), (4, 3), (8, 6), (64, 32)])
+    def test_workers_fit_into_memory(self, monkeypatch, ram_gb, workers):
+        monkeypatch.setattr("autosorter.core.perf.get_total_ram_bytes", lambda: ram_gb * GB)
+        with patch("autosorter.core.perf.get_cpu_count", return_value=32):
+            assert worker_count_for_mode(SpeedMode.FAST) == workers
+            assert worker_count_for_mode(SpeedMode.QUIET) == 1
 
     def test_speed_mode_values(self):
         assert SpeedMode.QUIET.value == "quiet"
@@ -131,17 +147,19 @@ class TestMemoryMonitoring:
         # On Windows/Linux/macOS, current process RSS should be > 10 MB
         assert rss > 10 * 1024 * 1024
 
-    def test_memory_limits_configured_correctly(self):
-        assert MEMORY_SOFT_LIMIT == int(1.2 * 1024 * 1024 * 1024)
-        assert MEMORY_HARD_LIMIT == int(1.5 * 1024 * 1024 * 1024)
+    def test_installed_memory_is_known(self):
+        assert get_total_ram_bytes() > 1 * GB  # imported above, so not the replaced one
 
-    def test_is_memory_pressure_logic(self):
-        # Under 1.2 GB -> False
-        with patch("autosorter.core.perf.get_rss_bytes", return_value=500 * 1024 * 1024):
+    def test_limit_is_a_quarter_of_the_memory(self, monkeypatch):
+        assert memory_limit() == 16 * GB
+        monkeypatch.setattr("autosorter.core.perf.get_total_ram_bytes", lambda: 0)
+        assert memory_limit() == 1 * GB  # unknown: assume a small PC
+
+    def test_is_memory_pressure_logic(self, monkeypatch):
+        monkeypatch.setattr("autosorter.core.perf.get_total_ram_bytes", lambda: 4 * GB)
+        with patch("autosorter.core.perf.get_rss_bytes", return_value=GB - 1):
             assert is_memory_pressure() is False
-
-        # Over 1.2 GB -> True
-        with patch("autosorter.core.perf.get_rss_bytes", return_value=int(1.3 * 1024 * 1024 * 1024)):
+        with patch("autosorter.core.perf.get_rss_bytes", return_value=GB + 1):
             assert is_memory_pressure() is True
 
         # Failed measurement (0) -> False (no false alarm)

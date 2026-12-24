@@ -209,7 +209,7 @@ def _read_image_safe(
                         pil_img = pil_img.resize(new_size, Image.Resampling.BILINEAR)
                 if pil_img.mode != "RGB":
                     pil_img = pil_img.convert("RGB")
-                rgb_array = np.array(pil_img)
+                rgb_array = np.asarray(pil_img)  # np.array would hold one more full-size copy
                 return cv2.cvtColor(rgb_array, cv2.COLOR_RGB2BGR)
         except Image.DecompressionBombError:
             # Pillow judged this a decompression bomb (a small file that expands to an

@@ -172,7 +172,7 @@ No screenshots are bundled yet so personal photos are never published in the rep
 - **Unencrypted local database:** `.autosorter/library.db` and thumbnails are plain local files protected by your OS account permissions, not encryption at rest.
 - **Capture date:** `Newest`/`Oldest` sorting uses the date the camera stored in the photo. Photos without one (screenshots, images from messengers, some RAW formats such as `.cr3` and `.raf`) use the file date. Libraries from older versions get their dates on the next scan.
 - **One window per library:** A library can be open in only one running Auto-Sorter at a time (`autosorter.lock` in the data folder), including over a shared network folder.
-- **Minimum hardware note:** CPU/memory safeguards (`Quiet` single-worker mode, below-normal thread priority, 1.2–1.5 GB RSS backpressure) target modest PCs, though no physical 4 GB dual-core hardware benchmark has been run.
+- **Minimum hardware note:** CPU/memory safeguards (`Quiet` single-worker mode, below-normal thread priority, scans aim to use at most a quarter of the installed memory) target modest PCs, though no physical 4 GB dual-core hardware benchmark has been run.
 
 ---
 
@@ -189,7 +189,7 @@ For developers reviewing or extending Auto-Sorter, the codebase separates core i
 
 ### Resource Controls & Thread Lifecycle
 
-- **Speed Dial & Thread Priority ([`perf.py`](autosorter/core/perf.py)):** Configures 1 worker (`Quiet`), half cores (`Normal`), or all cores (`Fast`), lowers Windows worker thread priority (`THREAD_PRIORITY_BELOW_NORMAL`), and applies producer backpressure against `1.2 GB` soft / `1.5 GB` hard RSS thresholds.
+- **Speed Dial & Thread Priority ([`perf.py`](autosorter/core/perf.py)):** Configures 1 worker (`Quiet`), half cores (`Normal`), or all cores (`Fast`), lowers Windows worker thread priority (`THREAD_PRIORITY_BELOW_NORMAL`), and uses fewer workers and queued photos where needed to stay around a quarter of the installed memory (about 1 GB on a 4 GB PC).
 - **Safe Shutdown (`main_window.py`, `export_page.py`, `photos_page.py`):** Background `QThread` workers use cooperative cancellation plus a deferred window-close check so active threads finish cleanly without ever calling `QThread.terminate()`.
 
 ### Repository Layout
