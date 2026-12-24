@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 from autosorter import __version__
 from autosorter.app.app_settings import app_settings
 from autosorter.app.collections_store import CollectionsStore
+from autosorter.app.library_lock import lock_library, unlock_library
 from autosorter.app.icons import get_icon
 from autosorter.app.theme import (
     ThemeTokens,
@@ -669,20 +670,37 @@ class MainWindow(QMainWindow):
         self.set_photo_folder(Path(folder))
 
     def set_photo_folder(self, folder: Path) -> None:
+        data_folder = self._data_folder if self._custom_data_folder else folder / ".autosorter"
+        if not self._reserve_library(data_folder):
+            return
         self._stop_pipeline_and_wait()
         self._photo_folder = folder
-        if not self._custom_data_folder:
-            self._data_folder = self._photo_folder / ".autosorter"
-
-        if self._data_folder is not None:
-            setup_logging(self._data_folder)
-            self._collections.set_data_folder(self._data_folder)
+        self._data_folder = data_folder
+        setup_logging(self._data_folder)
+        self._collections.set_data_folder(self._data_folder)
 
         self._save_library_paths()
         self._update_nav_enabled()
         self._reset_views()
         self._update_library_summary()
         self._show_collections_warning()
+
+    def _reserve_library(self, data_folder: Path) -> bool:
+        """Get data_folder ready for use, or tell the user why it can't be opened."""
+        try:
+            data_folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            log.exception("Could not create data folder %s", data_folder)
+            message = f"Can't use {data_folder}. Check that the drive is connected and writable."
+        else:
+            if lock_library(data_folder):
+                return True
+            message = (
+                "This library is already open in another Auto-Sorter window or on another "
+                "computer. Close it there first."
+            )
+        self.show_toast(message, kind="error", duration_ms=10000)
+        return False
 
     def _save_library_paths(self) -> None:
         self._settings.setValue("library/photo_folder", str(self._photo_folder or ""))
@@ -734,7 +752,7 @@ class MainWindow(QMainWindow):
 
     def _pick_data_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select data storage folder")
-        if not folder:
+        if not folder or not self._reserve_library(Path(folder)):
             return
         self._stop_pipeline_and_wait()
         self._custom_data_folder = True
@@ -1268,4 +1286,5 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self._viewers.clear()
+        unlock_library()
         super().closeEvent(event)

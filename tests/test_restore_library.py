@@ -8,6 +8,7 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from autosorter.app.app_settings import app_settings
+from autosorter.app.library_lock import unlock_library
 from autosorter.app.main_window import MainWindow
 from autosorter.core.db import Database
 
@@ -29,7 +30,8 @@ def _reopen() -> tuple[MainWindow, list]:
 
 
 def _unplug(folder: Path) -> Path:
-    """Move folder away, closing the app's log file first (Windows refuses otherwise)."""
+    """Move folder away, closing the app's open files first (Windows refuses otherwise)."""
+    unlock_library()
     for handler in list(logging.getLogger().handlers):
         if isinstance(handler, RotatingFileHandler):
             logging.getLogger().removeHandler(handler)
