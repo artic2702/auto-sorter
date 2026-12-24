@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
-from PySide6.QtCore import QByteArray, QSettings, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QByteArray, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QPixmapCache
 from shiboken6 import isValid
 from PySide6.QtWidgets import (
@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from autosorter import __version__
+from autosorter.app.app_settings import app_settings
 from autosorter.app.collections_store import CollectionsStore
 from autosorter.app.icons import get_icon
 from autosorter.app.theme import (
@@ -255,7 +256,7 @@ class MainWindow(QMainWindow):
         self._collections = CollectionsStore(None)
 
         # --- Shell state ---
-        self._settings = QSettings("AutoSorter", "Auto-Sorter")
+        self._settings = app_settings()
         self._manual_expand_narrow: bool = False
         self._sidebar_collapsed: bool = False
         self._current_page_key: str = "home"
@@ -650,7 +651,7 @@ class MainWindow(QMainWindow):
 
     def _load_speed_mode(self) -> SpeedMode:
         val = str(
-            QSettings("AutoSorter", "Auto-Sorter").value("pipeline/speed_mode", "normal")
+            app_settings().value("pipeline/speed_mode", "normal")
         ).lower()
         for mode in SpeedMode:
             if mode.value == val:

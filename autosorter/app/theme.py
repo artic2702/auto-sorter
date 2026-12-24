@@ -22,6 +22,7 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PySide6.QtWidgets import QApplication, QWidget
 from shiboken6 import isValid
 
+from autosorter.app.app_settings import app_settings
 from autosorter.paths import package_root
 
 
@@ -692,7 +693,7 @@ class ThemeManager(QObject):
         self._hooked_system = False
 
     def _settings(self) -> QSettings:
-        return QSettings("AutoSorter", "Auto-Sorter")
+        return app_settings()
 
     def _load_preference(self) -> str:
         val = str(

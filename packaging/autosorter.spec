@@ -53,6 +53,7 @@ hiddenimports = [
     "autosorter.core.pipeline_worker",
     "autosorter.core.export_worker",
     "autosorter.core.perf",
+    "autosorter.app.app_settings",
     "autosorter.app.main_window",
     "autosorter.app.dashboard_page",
     "autosorter.app.photos_page",
