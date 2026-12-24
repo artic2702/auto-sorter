@@ -22,6 +22,7 @@ def main() -> int:
     if APP_ICON.exists():
         window.setWindowIcon(QIcon(str(APP_ICON)))
     window.show()
+    window.restore_last_library()
     return app.exec()
 
 

@@ -674,10 +674,44 @@ class MainWindow(QMainWindow):
             setup_logging(self._data_folder)
             self._collections.set_data_folder(self._data_folder)
 
+        self._save_library_paths()
         self._update_nav_enabled()
         self._reset_views()
         self._update_library_summary()
         self._show_collections_warning()
+
+    def _save_library_paths(self) -> None:
+        self._settings.setValue("library/photo_folder", str(self._photo_folder or ""))
+        # Only a data folder the user chose; the default one follows the photo folder.
+        custom = self._data_folder if self._custom_data_folder else None
+        self._settings.setValue("library/data_folder", str(custom or ""))
+
+    def restore_last_library(self) -> None:
+        """Reopen the folders used last time. Called once at startup."""
+        photo_saved = self._settings.value("library/photo_folder", "")
+        data_saved = self._settings.value("library/data_folder", "")
+        if data_saved:
+            # Set even if it is unavailable right now, so that picking a photo folder does not
+            # silently start a second, empty library inside it.
+            self._custom_data_folder = True
+            self._data_folder = Path(data_saved)
+        if not photo_saved:
+            return
+
+        # The photos may be offline while the index is not: with a custom data folder the
+        # library can still be browsed. Without its index there is nothing to open.
+        photo_folder = Path(photo_saved)
+        index_folder = Path(data_saved) if data_saved else photo_folder
+        if index_folder.is_dir():
+            self.set_photo_folder(photo_folder)
+        missing = next((f for f in (index_folder, photo_folder) if not f.is_dir()), None)
+        if missing is not None:
+            self.show_toast(
+                f"Can't open {missing}. Connect the drive and restart Auto-Sorter, "
+                "or choose another folder.",
+                kind="error",
+                duration_ms=10000,
+            )
 
     def _pick_data_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select data storage folder")
@@ -688,6 +722,7 @@ class MainWindow(QMainWindow):
         self._data_folder = Path(folder)
         setup_logging(self._data_folder)
         self._collections.set_data_folder(self._data_folder)
+        self._save_library_paths()
         self._reset_views()
         self._update_library_summary()
         self._show_collections_warning()
