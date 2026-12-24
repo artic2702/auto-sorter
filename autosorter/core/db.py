@@ -272,6 +272,29 @@ class Database:
         self._tx_depth = 0
 
         self._setup()
+        self._follow_moved_library(str(db_path.parent.absolute()))
+
+    def _follow_moved_library(self, data_folder: str) -> None:
+        """
+        Correct the stored thumbnail paths if the library was moved since it was last opened,
+        for example to another folder or because its drive got a different letter.
+        """
+        if self.get_meta("data_folder") == data_folder:
+            return
+
+        def relocate(thumb_path: str) -> str:
+            folder, name = Path(thumb_path).parts[-2:]
+            return str(Path(data_folder, folder, name))
+
+        self._conn.create_function("relocate", 1, relocate, deterministic=True)
+        with self.transaction(immediate=True):
+            for table, folder in (("images", "thumbs"), ("faces", "face_thumbs")):
+                self._conn.execute(
+                    f"UPDATE {table} SET thumb_path = relocate(thumb_path) "
+                    "WHERE thumb_path LIKE ? OR thumb_path LIKE ?",
+                    (f"%\\{folder}\\%", f"%/{folder}/%"),
+                )
+            self.set_meta("data_folder", data_folder)
 
     def _setup(self) -> None:
         """Create tables and configure the database on first open."""
