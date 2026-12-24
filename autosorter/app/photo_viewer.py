@@ -872,7 +872,8 @@ class PhotoViewer(QWidget):
             panel.show()
             self._similar_panels.append(panel)
         elif action == delete_act:
-            from autosorter.app.people_panel import bulk_delete_faces, confirm_delete_faces
+            from autosorter.app.people_panel import confirm_delete_faces
+            from autosorter.core.face_edits import bulk_delete_faces
 
             if confirm_delete_faces(self, 1):
                 if bulk_delete_faces(self._data_folder, [face_id]) > 0:

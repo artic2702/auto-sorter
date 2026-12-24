@@ -6,6 +6,7 @@ Albums page — Smart albums (Group Photos, Unassigned Faces, Text & Documents)
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -31,15 +32,14 @@ from autosorter.app.icons import get_icon, get_icon_pixmap
 from autosorter.app.people_panel import (
     MoveFaceDialog,
     SelectableFaceView,
-    bulk_delete_faces,
-    bulk_reassign_faces,
     confirm_delete_faces,
-    recheck_unassigned_faces,
 )
 from autosorter.app.photo_grid import GRID_THUMB_SIZE, PhotoGridModel, PhotoGridView
 from autosorter.app.theme import ThemeTokens, connect_theme_changed, get_theme_manager
-from autosorter.app.widgets import ElidedLabel, EmptyStateWidget, PageHeader
+from autosorter.app.widgets import ElidedLabel, EmptyStateWidget, PageHeader, person_label_map
+from autosorter.core.cluster import recheck_unassigned_faces
 from autosorter.core.db import Database
+from autosorter.core.face_edits import bulk_delete_faces, bulk_reassign_faces
 
 if TYPE_CHECKING:
     from autosorter.app.main_window import MainWindow
@@ -57,11 +57,17 @@ class _RecheckWorker(QThread):
     def __init__(self, data_folder: Path) -> None:
         super().__init__()
         self.data_folder = data_folder
-        self.summary: Optional[Dict[str, int]] = None
+        self.summary: Optional[Dict[str, int]] = None  # person's name -> faces added
 
     def run(self) -> None:
         try:
-            self.summary = recheck_unassigned_faces(self.data_folder)
+            added = recheck_unassigned_faces(self.data_folder)
+            with Database(self.data_folder / "library.db") as db:
+                labels = person_label_map(db.get_all_persons())
+            summary: Counter[str] = Counter()  # two people can have the same name
+            for person_id, count in added.items():
+                summary[labels.get(person_id, "Person")] += count
+            self.summary = dict(summary)
         except Exception:
             log.exception("Recheck of unassigned faces failed")
 

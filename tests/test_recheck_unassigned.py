@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from autosorter.app import people_panel
+from autosorter.core.cluster import recheck_unassigned_faces
 from autosorter.core.db import Database
 
 
@@ -41,7 +41,7 @@ def _owners(folder, faces):
 
 def test_faces_are_matched(library):
     folder, (mum, _bob), unknown = library
-    assert people_panel.recheck_unassigned_faces(folder) == {"Mum": 5}
+    assert recheck_unassigned_faces(folder) == {mum: 5}
     assert _owners(folder, unknown) == [mum] * 5
     with Database(folder / "library.db") as db:
         assert db.get_person_by_id(mum)["face_count"] == 9
@@ -73,12 +73,12 @@ def test_edits_made_meanwhile_win(library, monkeypatch):
         db.assign_face_to_person(db.insert_face(same_photo, 5, 5, 9, 9, 0.9), mum)
 
     _edit_before_saving(monkeypatch, folder, edit)
-    assert people_panel.recheck_unassigned_faces(folder) == {"Mum": 1}
+    assert recheck_unassigned_faces(folder) == {mum: 1}
     assert _owners(folder, unknown) == [bob, None, None, None, mum]
 
 
 def test_person_deleted_meanwhile(library, monkeypatch):
     folder, (mum, _bob), unknown = library
     _edit_before_saving(monkeypatch, folder, lambda db: db.delete_person(mum))
-    assert people_panel.recheck_unassigned_faces(folder) == {}
+    assert recheck_unassigned_faces(folder) == {}
     assert _owners(folder, unknown) == [None] * 5

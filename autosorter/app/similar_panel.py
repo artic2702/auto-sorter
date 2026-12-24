@@ -428,12 +428,7 @@ class SimilarPanel(QWidget):
 
                 all_persons = db.get_all_persons()
                 p_labels = person_label_map(all_persons)
-                face_pid_map = {
-                    r["id"]: r["person_id"]
-                    for r in db._conn.execute(
-                        "SELECT id, person_id FROM faces WHERE det_score > 0"
-                    ).fetchall()
-                }
+                face_pid_map = db.get_face_person_map()
                 img_meta = {
                     r["id"]: (Path(r["path"]).name, r["taken_at"] or "")
                     for r in db.get_all_images_with_thumbs()
@@ -537,14 +532,9 @@ class SimilarPanel(QWidget):
                 results = self._find_similar(query_emb, query_face["image_id"], all_faces)
 
                 # Map face -> consistent person label
-                face_person_map = {}
-                for row in db._conn.execute(
-                    "SELECT id, person_id FROM faces WHERE det_score > 0"
-                ).fetchall():
-                    pid = row["person_id"]
-                    face_person_map[row["id"]] = (
-                        p_labels.get(pid, "Unassigned") if pid else "Unassigned"
-                    )
+                face_person_map = {
+                    fid: p_labels.get(pid, "Unassigned") for fid, pid in face_pid_map.items()
+                }
 
             self._empty.setVisible(False)
             self._content.setVisible(True)

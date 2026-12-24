@@ -22,6 +22,7 @@ from collections import Counter, defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
+from autosorter.core.cluster import pick_cover_faces
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
 
@@ -778,7 +779,6 @@ def run_graph_clustering(
         db.refresh_person_face_counts(protected_pids)
 
         # Update cover faces for all persons to the highest quality photo
-        from autosorter.core.cluster import pick_cover_faces
         pick_cover_faces(db)
 
     return report

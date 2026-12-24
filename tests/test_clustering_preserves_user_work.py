@@ -197,7 +197,7 @@ def test_two_new_clusters_sharing_photos_do_not_both_join_one_protected_person(l
 
 def test_deleted_person_faces_do_not_recluster_on_rescan(tmp_path: Path):
     """Regression: deleting a person must lock its faces as user-unassigned so Re-scan never recreates it."""
-    from autosorter.app.people_panel import recheck_unassigned_faces
+    from autosorter.core.cluster import recheck_unassigned_faces
 
     data_dir = tmp_path / ".autosorter"
     data_dir.mkdir(parents=True)

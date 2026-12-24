@@ -1,11 +1,12 @@
 """
-Upkeep of people after clustering: cover photos, and re-checking a person's album.
+Upkeep of people after clustering: cover photos, and re-checking who a face belongs to.
 
 Grouping faces into people is done in graph_cluster.py.
 """
 
 from collections import defaultdict
-from typing import Dict, Set
+from pathlib import Path
+from typing import Any, Dict, List, Set
 
 import numpy as np
 
@@ -154,3 +155,83 @@ def clean_up_person_album(
     return dict(moved_counts)
 
 
+def recheck_unassigned_faces(
+    data_folder: Path,
+    min_sim: float = 0.48,
+    strong_sim: float = 0.55,
+    top_k: int = 5,
+    min_top_k: float = 0.44,
+    min_margin: float = 0.02,
+) -> Dict[int, int]:
+    """
+    Match unassigned faces against existing people using centroid & top-K checks.
+
+    Returns {person id: number of faces that were added}.
+    """
+    with Database(data_folder / "library.db") as db:
+        unknown_faces = db.get_unknown_faces()
+        persons = [p for p in db.get_all_persons() if p["centroid"]]
+        if not unknown_faces or not persons:
+            return {}
+
+        person_ids = [int(p["id"]) for p in persons]
+        centroids = np.stack([FaceRecognizer.bytes_to_embedding(p["centroid"]) for p in persons])
+        person_members: Dict[int, Any] = {}  # person id -> one embedding per row
+        people_in_image: Dict[int, List[int]] = defaultdict(list)  # image id -> rows in centroids
+
+        for row, pid in enumerate(person_ids):
+            p_faces = db.get_faces_for_person(pid)
+            members = [
+                FaceRecognizer.bytes_to_embedding(f["embedding"])
+                for f in p_faces
+                if f["embedding"] is not None
+            ]
+            person_members[pid] = np.stack(members) if members else centroids[row:row + 1]
+            for f in p_faces:
+                people_in_image[int(f["image_id"])].append(row)
+
+        matches: List[tuple[int, int, float]] = []  # (face id, person id, similarity)
+        for face in unknown_faces:
+            if not face["embedding"] or face["assign_source"] == "user":
+                continue
+            emb = FaceRecognizer.bytes_to_embedding(face["embedding"])
+            img_id = int(face["image_id"])
+
+            sims = centroids @ emb
+            sims[people_in_image[img_id]] = -np.inf  # nobody is in the same photo twice
+            best = int(np.argmax(sims))
+            best_sim, best_pid = float(sims[best]), person_ids[best]
+            if best_sim < min(min_sim, strong_sim):
+                continue  # also when everybody is already in this photo
+            sims[best] = -np.inf
+            second_sim = max(float(sims.max()), -1.0)
+
+            member_sims = person_members[best_pid] @ emb
+            top_avg = float(np.sort(member_sims)[-top_k:].mean())
+
+            is_strong = best_sim >= strong_sim and top_avg >= min_top_k
+            is_good = (
+                best_sim >= min_sim
+                and top_avg >= min_top_k
+                and (best_sim - second_sim) >= min_margin
+            )
+            if not (is_strong or is_good):
+                continue
+
+            matches.append((int(face["id"]), best_pid, best_sim))
+            people_in_image[img_id].append(best)
+            person_members[best_pid] = np.vstack([person_members[best_pid], emb])
+
+        # Matching can take a while and the user may be editing meanwhile, so the library is only
+        # locked now, and matches that no longer apply are dropped.
+        moved_counts: Dict[int, int] = defaultdict(int)
+        with db.transaction(immediate=True):
+            for face_id, pid, similarity in matches:
+                if db.assign_if_still_unassigned(face_id, pid, similarity):
+                    moved_counts[pid] += 1
+            for pid in moved_counts:
+                db.recompute_person_centroid(pid)
+            if moved_counts:
+                pick_cover_faces(db)
+
+    return dict(moved_counts)

@@ -1266,20 +1266,20 @@ class Database:
             return None
 
         old_person_id = face["person_id"]
-        self._conn.execute(
-            """
-            UPDATE faces
-            SET person_id = NULL, assign_source = 'user', assign_conf = NULL
-            WHERE id = ?
-            """,
-            (face_id,),
-        )
-        self._commit()
+        with self.transaction():
+            self._conn.execute(
+                """
+                UPDATE faces
+                SET person_id = NULL, assign_source = 'user', assign_conf = NULL
+                WHERE id = ?
+                """,
+                (face_id,),
+            )
 
-        if old_person_id is not None:
-            self.recompute_person_centroid(old_person_id)
+            if old_person_id is not None:
+                self.recompute_person_centroid(old_person_id)
 
-        return old_person_id
+            return old_person_id
 
     def reassign_face(self, face_id: int, new_person_id: int) -> None:
         """
@@ -1295,19 +1295,66 @@ class Database:
         if old_person_id == new_person_id:
             return
 
+        with self.transaction():
+            self._conn.execute(
+                """
+                UPDATE faces
+                SET person_id = ?, assign_source = 'user', assign_conf = 1.0
+                WHERE id = ?
+                """,
+                (new_person_id, face_id),
+            )
+
+            self.recompute_person_centroid(new_person_id)
+            if old_person_id is not None:
+                self.recompute_person_centroid(old_person_id)
+
+    def get_person_ids_of_faces(self, face_ids: Iterable[int]) -> set[int]:
+        """Everyone that at least one of these faces belongs to."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT person_id FROM faces WHERE person_id IS NOT NULL "
+            f"AND id IN ({self._id_list(face_ids)})"
+        )
+        return {int(r["person_id"]) for r in rows}
+
+    def set_person_of_faces(self, face_ids: Iterable[int], person_id: Optional[int]) -> None:
+        """
+        Record the user's decision who these faces belong to. None means "unassigned".
+
+        The caller must recompute_person_centroid() everyone who gained or lost a face.
+        """
         self._conn.execute(
-            """
-            UPDATE faces
-            SET person_id = ?, assign_source = 'user', assign_conf = 1.0
-            WHERE id = ?
-            """,
-            (new_person_id, face_id),
+            "UPDATE faces SET person_id = ?, assign_source = 'user', assign_conf = ? "
+            f"WHERE id IN ({self._id_list(face_ids)})",
+            (person_id, None if person_id is None else 1.0),
         )
         self._commit()
 
-        self.recompute_person_centroid(new_person_id)
-        if old_person_id is not None:
-            self.recompute_person_centroid(old_person_id)
+    def delete_faces(self, face_ids: Iterable[int]) -> None:
+        """
+        Delete faces for good. A photo left without any is marked, so it is not searched again.
+
+        The caller must recompute_person_centroid() everyone who lost a face.
+        """
+        ids = self._id_list(face_ids)
+        with self.transaction():
+            images = self._conn.execute(
+                f"SELECT DISTINCT image_id FROM faces WHERE id IN ({ids})"
+            ).fetchall()
+            self._conn.execute(f"DELETE FROM faces WHERE id IN ({ids})")
+            for row in images:
+                if not self.get_faces_for_image(row["image_id"]):
+                    self.mark_no_faces(row["image_id"])
+
+    def is_face_thumb_used(self, thumb_path: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM faces WHERE thumb_path = ? LIMIT 1", (thumb_path,)
+        ).fetchone() is not None
+
+    def get_face_person_map(self) -> dict[int, Optional[int]]:
+        """Return {face_id: person_id, or None if unassigned} for all real faces."""
+        rows = self._conn.execute("SELECT id, person_id FROM faces WHERE det_score > 0")
+        return {r["id"]: r["person_id"] for r in rows}
 
     def create_person_for_face(self, face_id: int, display_name: Optional[str] = None) -> int:
         """
@@ -1328,28 +1375,28 @@ class Database:
             person_number = self.get_next_person_number()
             display_name = f"Person {person_number}"
 
-        person_id = self.insert_person(
-            display_name=display_name,
-            centroid_bytes=face["embedding"],
-            face_count=1,
-            cover_face_id=face_id,
-            name_is_user_set=1 if is_user_named else 0,
-        )
+        with self.transaction():
+            person_id = self.insert_person(
+                display_name=display_name,
+                centroid_bytes=face["embedding"],
+                face_count=1,
+                cover_face_id=face_id,
+                name_is_user_set=1 if is_user_named else 0,
+            )
 
-        self._conn.execute(
-            """
-            UPDATE faces
-            SET person_id = ?, assign_source = 'user', assign_conf = 1.0
-            WHERE id = ?
-            """,
-            (person_id, face_id),
-        )
-        self._commit()
+            self._conn.execute(
+                """
+                UPDATE faces
+                SET person_id = ?, assign_source = 'user', assign_conf = 1.0
+                WHERE id = ?
+                """,
+                (person_id, face_id),
+            )
 
-        if old_person_id is not None:
-            self.recompute_person_centroid(old_person_id)
+            if old_person_id is not None:
+                self.recompute_person_centroid(old_person_id)
 
-        return person_id
+            return person_id
 
     # ------------------------------------------------------------------
     # M6: Resume & Incremental Scan

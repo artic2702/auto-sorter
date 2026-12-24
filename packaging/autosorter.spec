@@ -49,6 +49,7 @@ hiddenimports = [
     "autosorter.core.face_crop",
     "autosorter.core.face_detect",
     "autosorter.core.face_embed",
+    "autosorter.core.face_edits",
     "autosorter.core.graph_cluster",
     "autosorter.core.pipeline_worker",
     "autosorter.core.export_worker",
