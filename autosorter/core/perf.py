@@ -85,6 +85,16 @@ def worker_count_for_mode(mode: SpeedMode) -> int:
 # Thread Priority (per-thread)
 # ══════════════════════════════════════════════════════════════════════
 
+def opencv_threads_for_mode(mode: SpeedMode) -> int:
+    """
+    Value for cv2.setNumThreads(): how many threads OpenCV may use inside each worker.
+
+    OpenCV splits a single detection over every core on its own, so limiting the number of
+    workers alone does not keep Quiet mode quiet. -1 is OpenCV's default (all cores).
+    """
+    return 1 if mode == SpeedMode.QUIET else -1
+
+
 def set_current_thread_below_normal() -> bool:
     """Lower the priority of the CALLING thread only (Windows). No-op elsewhere.
 

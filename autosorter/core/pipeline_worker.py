@@ -45,6 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional
 
+import cv2
 from PySide6.QtCore import QThread, Signal
 
 log = logging.getLogger(__name__)
@@ -57,6 +58,7 @@ from autosorter.core.face_detect import FaceDetector
 from autosorter.core.face_embed import FaceRecognizer
 from autosorter.core.perf import (
     SpeedMode,
+    opencv_threads_for_mode,
     worker_count_for_mode,
     set_current_thread_below_normal,
     is_memory_pressure,
@@ -156,6 +158,7 @@ class PipelineWorker(QThread):
             # opening it would create an empty library where the real one used to be.
             if not self._photo_folder.is_dir():
                 raise PhotoFolderUnavailableError(_FOLDER_UNAVAILABLE)
+            cv2.setNumThreads(opencv_threads_for_mode(self._speed_mode))
             db = Database(self._data_folder / "library.db")
 
             summary = {
@@ -218,6 +221,7 @@ class PipelineWorker(QThread):
             log.exception("Pipeline execution failed")
             self.error.emit(f"Pipeline failed: {e}")
         finally:
+            cv2.setNumThreads(-1)  # process-wide setting: give the rest of the app its default back
             if db is not None:
                 db.close()
 
