@@ -12,10 +12,11 @@ Features:
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QImage,
@@ -42,6 +43,24 @@ from PySide6.QtWidgets import (
 from autosorter.app.collections_store import CollectionsStore
 from autosorter.app.icons import get_icon
 from autosorter.app.widgets import ElidedLabel, person_label_map
+from autosorter.core.thumbnailer import _read_image_safe
+
+
+# Photos are decoded here so that the window never waits for one. The second thread is for when the
+# user moves on while a photo that is no longer needed is still being decoded.
+_DECODERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="viewer")
+_THUMB_KEYS = ("thumb_path", "width", "height")
+
+
+def _decode_photo(path: str) -> Optional[QImage]:
+    img = _read_image_safe(path)
+    if img is None:
+        return None
+    h, w = img.shape[:2]
+    # Converting (which also copies) here saves the UI thread from doing it in QPixmap.fromImage
+    return QImage(img.data, w, h, 3 * w, QImage.Format.Format_BGR888).convertToFormat(
+        QImage.Format.Format_RGB32
+    )
 
 
 class _ViewerCanvas(QLabel):
@@ -155,6 +174,14 @@ class _ViewerCanvas(QLabel):
         super().wheelEvent(event)
 
 
+class _ViewerScrollArea(QScrollArea):
+    viewport_resized = Signal()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.viewport_resized.emit()
+
+
 class PhotoViewer(QWidget):
     """Dark immersive photo viewer with arrow navigation, zoom, info drawer, and face tags."""
 
@@ -186,7 +213,14 @@ class PhotoViewer(QWidget):
         self._image_path: str = image_path
         self._faces: list = [f for f in faces if f["det_score"] >= 0]
 
-        self._raw_pixmap: Optional[QPixmap] = None
+        self._raw_pixmap: Optional[QPixmap] = None  # the photo, or its thumbnail while loading
+        self._image_size = QSize()  # of the photo itself, also while the thumbnail is shown
+        self._direction = 1  # last navigation step: +1 or -1
+        self._decoding: Dict[str, Future] = {}
+        # Polled instead of signalled: worker threads must never hold a reference to a widget
+        self._decode_timer = QTimer(self)
+        self._decode_timer.setInterval(10)
+        self._decode_timer.timeout.connect(self._check_decoded)
         self._zoom_mode: str = "fit"  # "fit" or "custom"
         self._zoom_factor: float = 1.0
         self._show_face_tags: bool = True
@@ -334,7 +368,8 @@ class PhotoViewer(QWidget):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
-        self._scroll = QScrollArea()
+        self._scroll = _ViewerScrollArea()
+        self._scroll.viewport_resized.connect(self._on_viewport_resized)
         self._scroll.setWidgetResizable(False)
         self._scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -443,24 +478,62 @@ class PhotoViewer(QWidget):
 
         self._update_favorite_icon()
 
-        from autosorter.core.thumbnailer import _read_image_safe
+        self._show_thumbnail()
+        self._forget_decoded(keep=self._image_path)  # e.g. photos skipped by holding an arrow key
+        self._start_decoding(self._image_path)
+        self._decode_timer.start()
 
-        img = _read_image_safe(self._image_path)
-        if img is None:
-            self._raw_pixmap = None
-            self._canvas.set_face_rects([])
-            self._canvas.set_pan_enabled(False)
-            vp = self._scroll.viewport().size()
-            self._canvas.setFixedSize(max(200, vp.width()), max(200, vp.height()))
-            self._canvas.setText("Could not load image")
-            self._update_info_drawer()
-            return
-
-        h, w = img.shape[:2]
-        qimg = QImage(img.data, w, h, 3 * w, QImage.Format.Format_BGR888).copy()
-        self._raw_pixmap = QPixmap.fromImage(qimg)
-        self._render_pixmap()
+    def _show_thumbnail(self) -> None:
+        """Show the enlarged thumbnail until the photo itself has been decoded."""
+        row = self._current_image_row()
+        known = {k: row[k] for k in ("thumb_path", "width", "height") if k in row.keys()} if row else {}
+        thumb = QPixmap(known["thumb_path"]) if all(known.get(k) for k in _THUMB_KEYS) else QPixmap()
+        if thumb.isNull():
+            self._show_message("Loading...")
+        else:
+            self._raw_pixmap = thumb
+            self._image_size = QSize(known["width"], known["height"])
+            self._render_pixmap()
         self._update_info_drawer()
+
+    def _show_message(self, text: str) -> None:
+        self._raw_pixmap = None
+        self._canvas.set_face_rects([])
+        self._canvas.set_pan_enabled(False)
+        vp = self._scroll.viewport().size()
+        self._canvas.setFixedSize(max(200, vp.width()), max(200, vp.height()))
+        self._canvas.setText(text)
+
+    def _start_decoding(self, path: str) -> None:
+        if path not in self._decoding:
+            self._decoding[path] = _DECODERS.submit(_decode_photo, path)
+
+    def _check_decoded(self) -> None:
+        future = self._decoding.get(self._image_path)
+        if future is None or not future.done():
+            return
+        self._decode_timer.stop()
+        image = None if future.exception() else future.result()
+        if image is None:
+            self._show_message("Could not load image")
+        else:
+            self._raw_pixmap = QPixmap.fromImage(image)
+            self._image_size = image.size()
+            self._render_pixmap()
+        self._update_info_drawer()
+
+        # Have the photo that probably comes next ready. Only that one: each takes about 100 MB.
+        upcoming = self._current_index + self._direction
+        keep = None
+        if self._current_index >= 0 and 0 <= upcoming < len(self._image_list):
+            keep = self._image_list[upcoming]["path"]
+        self._forget_decoded(keep)
+        if keep is not None:
+            self._start_decoding(keep)
+
+    def _forget_decoded(self, keep: Optional[str] = None) -> None:
+        for path in [p for p in self._decoding if p != keep]:
+            self._decoding.pop(path).cancel()
 
     def _refresh_faces_and_names(self) -> Tuple[list, dict]:
         names: dict = {}
@@ -510,11 +583,11 @@ class PhotoViewer(QWidget):
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-            self._zoom_factor = display.width() / max(1, self._raw_pixmap.width())
+            self._zoom_factor = display.width() / max(1, self._image_size.width())
             self._fit_btn.setChecked(True)
         else:
-            target_w = max(40, int(round(self._raw_pixmap.width() * self._zoom_factor)))
-            target_h = max(40, int(round(self._raw_pixmap.height() * self._zoom_factor)))
+            target_w = max(40, int(round(self._image_size.width() * self._zoom_factor)))
+            target_h = max(40, int(round(self._image_size.height() * self._zoom_factor)))
             display = self._raw_pixmap.scaled(
                 target_w,
                 target_h,
@@ -528,8 +601,8 @@ class PhotoViewer(QWidget):
         face_rects: List[Tuple[QRect, dict]] = []
 
         if self._show_face_tags and faces:
-            sx = display.width() / max(1, self._raw_pixmap.width())
-            sy = display.height() / max(1, self._raw_pixmap.height())
+            sx = display.width() / max(1, self._image_size.width())
+            sy = display.height() / max(1, self._image_size.height())
             painter = QPainter(display)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             fm = painter.fontMetrics()
@@ -589,6 +662,7 @@ class PhotoViewer(QWidget):
         nxt = self._current_index + delta
         if 0 <= nxt < len(self._image_list):
             self._current_index = nxt
+            self._direction = delta
             self._image_path = self._image_list[nxt]["path"]
             self._zoom_mode = "fit"
             self._load_current_image()
@@ -624,7 +698,7 @@ class PhotoViewer(QWidget):
             b = p.stat().st_size
             size_txt = f"{b / (1024 * 1024):.1f} MB" if b >= 1024 * 1024 else f"{b // 1024} KB"
         dims = (
-            f"{self._raw_pixmap.width()} × {self._raw_pixmap.height()}"
+            f"{self._image_size.width()} × {self._image_size.height()}"
             if self._raw_pixmap and not self._raw_pixmap.isNull()
             else "Unknown"
         )
@@ -862,6 +936,12 @@ class PhotoViewer(QWidget):
             return
         super().keyPressEvent(event)
 
+    def _on_viewport_resized(self) -> None:
+        # The viewport gets its new size only after resizeEvent. Fit mode never shows scroll bars,
+        # so rendering here cannot resize the viewport again.
+        if self._zoom_mode == "fit" and self._raw_pixmap is not None:
+            self._render_pixmap()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self._raw_pixmap is not None and not self._raw_pixmap.isNull():
@@ -871,6 +951,8 @@ class PhotoViewer(QWidget):
             self._canvas.setFixedSize(max(1, vp.width()), max(1, vp.height()))
 
     def closeEvent(self, event) -> None:
+        self._decode_timer.stop()
+        self._forget_decoded()
         self._raw_pixmap = None
         self._canvas.clear()
         super().closeEvent(event)
