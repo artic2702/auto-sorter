@@ -1,6 +1,9 @@
-PySide6>=6.7
-opencv-python>=4.10
-numpy>=1.26
-pillow>=10.0
-pillow-heif>=0.15
-rawpy>=0.20
+# Exact versions, so that every installation and release behaves the same. A different OpenCV or
+# Pillow can change which faces are found. To update one: change it here, run the tests, and
+# compare the results on a real library before releasing.
+PySide6==6.11.1
+opencv-python==5.0.0.93
+numpy==2.5.2
+pillow==12.3.0
+pillow-heif==1.5.0
+rawpy==0.27.0
