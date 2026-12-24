@@ -25,6 +25,7 @@ import hashlib
 import io
 import logging
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -319,6 +320,37 @@ def generate_thumbnail(
     encoded.tofile(str(thumb_path))
 
     return str(thumb_path), orig_w, orig_h
+
+
+def read_taken_at(image_path: str, mtime: float) -> Optional[str]:
+    """
+    When the photo was taken, as sortable text ("2024-05-01 13:22:05").
+
+    Uses the date the camera wrote into the file. Photos without one (screenshots, images sent
+    through messengers, some RAW formats) get their file date, mtime. Returns None if the file
+    can't be opened right now, so that the caller can try again later.
+    """
+    try:
+        with open(image_path, "rb") as f:
+            try:
+                with Image.open(f) as img:  # reads the header only, does not decode the photo
+                    exif = img.getexif().get_ifd(0x8769)
+            except Exception:  # damaged metadata raises almost anything
+                log.debug("No readable metadata in %s", image_path, exc_info=True)
+                exif = {}
+    except OSError:
+        return None
+
+    for tag in (36867, 36868):  # DateTimeOriginal, DateTimeDigitized
+        try:
+            taken = datetime.strptime(str(exif.get(tag))[:19], "%Y:%m:%d %H:%M:%S")
+        except ValueError:  # absent, blank, or "0000:00:00 00:00:00" from an unset camera clock
+            continue
+        return taken.isoformat(" ")
+    try:
+        return datetime.fromtimestamp(int(mtime)).isoformat(" ")
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 def compute_sha256(file_path: str) -> Optional[str]:

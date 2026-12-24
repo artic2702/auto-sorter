@@ -384,6 +384,7 @@ class Database:
                 mtime  = excluded.mtime,
                 status = excluded.status,
                 error  = excluded.error,
+                taken_at = excluded.taken_at,
                 error_count = 0
             """,
             (path, size, mtime, sha256, width, height, taken_at,
@@ -471,6 +472,17 @@ class Database:
             if row is None:
                 break
             yield row
+
+    def get_images_without_date(self) -> list:
+        """(id, path, mtime) of processed photos whose taken_at has not been read yet."""
+        return self._conn.execute(
+            "SELECT id, path, mtime FROM images WHERE taken_at IS NULL AND status = 'processed'"
+        ).fetchall()
+
+    def set_taken_dates(self, dates: Iterable[tuple]) -> None:
+        """Store (taken_at, image_id) pairs in one commit."""
+        self._conn.executemany("UPDATE images SET taken_at = ? WHERE id = ?", dates)
+        self._commit()
 
     def update_status(self, image_id: int, status: str,
                       error: Optional[str] = None) -> None:

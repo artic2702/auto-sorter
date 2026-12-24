@@ -65,7 +65,12 @@ from autosorter.core.perf import (
     get_rss_bytes,
 )
 from autosorter.core.scanner import scan_folder
-from autosorter.core.thumbnailer import compute_sha256, generate_thumbnail, _read_image_safe
+from autosorter.core.thumbnailer import (
+    _read_image_safe,
+    compute_sha256,
+    generate_thumbnail,
+    read_taken_at,
+)
 
 
 # Number of faces to accumulate before committing to SQLite.
@@ -322,6 +327,25 @@ class PipelineWorker(QThread):
                 done, pending_count,
                 f"Thumbnails: {done}/{pending_count}"
             )
+
+        self._read_taken_dates(db)
+
+    def _read_taken_dates(self, db: Database) -> None:
+        """Phase 1d: Read when photos were taken (new ones, and all from older versions once)."""
+        rows = db.get_images_without_date()
+        for start in range(0, len(rows), 200):
+            dates = []
+            for row in rows[start:start + 200]:
+                if self._cancel:
+                    break
+                taken_at = read_taken_at(row["path"], row["mtime"])
+                if taken_at is not None:
+                    dates.append((taken_at, row["id"]))
+            db.set_taken_dates(dates)
+            if self._cancel:
+                return
+            done = min(start + 200, len(rows))
+            self.progress.emit(done, len(rows), f"Dates: {done}/{len(rows)}")
 
     # ──────────────────────────────────────────────────────────────────
     # Stage 2: Face Detection + Inline Embedding (M8: Multi-Worker)

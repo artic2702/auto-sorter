@@ -170,7 +170,7 @@ No screenshots are bundled yet so personal photos are never published in the rep
 - **Windows-first desktop app:** Designed and tested on Windows 10/11 (x64); thread-priority helpers and packaging target Windows.
 - **Self-contained bundle size:** The PyInstaller distribution is ~338 MB because it embeds Python, PySide6/Qt, OpenCV, `rawpy`, and both ONNX models so it runs standalone without external runtimes.
 - **Unencrypted local database:** `.autosorter/library.db` and thumbnails are plain local files protected by your OS account permissions, not encryption at rest.
-- **Capture date (`taken_at`) not yet populated:** EXIF date extraction is reserved in the database schema; when `taken_at` is `NULL`, `Newest`/`Oldest` sorting falls back to database insertion order (`images.id`) rather than file modification time, while `Name` sorts by filename.
+- **Capture date:** `Newest`/`Oldest` sorting uses the date the camera stored in the photo. Photos without one (screenshots, images from messengers, some RAW formats such as `.cr3` and `.raf`) use the file date. Libraries from older versions get their dates on the next scan.
 - **Last folder not persisted:** Choosing the active photo folder at launch is explicit each session rather than auto-reopening the last library.
 - **Minimum hardware note:** CPU/memory safeguards (`Quiet` single-worker mode, below-normal thread priority, 1.2–1.5 GB RSS backpressure) target modest PCs, though no physical 4 GB dual-core hardware benchmark has been run.
 
