@@ -346,15 +346,9 @@ class ExportPage(QWidget):
 
             image_ids = set()
             with Database(data_folder / "library.db") as db:
-                pids = self._selected_person_ids()
-                if pids is None:
-                    for p in db.get_all_persons():
-                        for row in db.get_images_for_person(p["id"]):
-                            image_ids.add(row["id"])
-                else:
-                    for pid in pids:
-                        for row in db.get_images_for_person(pid):
-                            image_ids.add(row["id"])
+                for pid in self._selected_person_ids():
+                    for row in db.get_images_for_person(pid):
+                        image_ids.add(row["id"])
                 if self._cb_group.isChecked():
                     for row in db.get_group_photos():
                         image_ids.add(row["id"])
@@ -391,13 +385,13 @@ class ExportPage(QWidget):
             self._people_list.item(i).setCheckState(Qt.CheckState.Unchecked)
         self._on_selection_edited()
 
-    def _selected_person_ids(self) -> Optional[List[int]]:
-        if self._rb_all_people.isChecked():
-            return None
+    def _selected_person_ids(self) -> List[int]:
+        """Ids to export. The list holds visible people only, so hidden ones are never included."""
+        everyone = self._rb_all_people.isChecked()
         return [
             self._people_list.item(i).data(Qt.ItemDataRole.UserRole)
             for i in range(self._people_list.count())
-            if self._people_list.item(i).checkState() == Qt.CheckState.Checked
+            if everyone or self._people_list.item(i).checkState() == Qt.CheckState.Checked
         ]
 
     def _pick_dest(self) -> None:

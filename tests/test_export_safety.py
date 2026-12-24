@@ -7,8 +7,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from PySide6.QtWidgets import QApplication
 
 import autosorter.core.export as export_mod
+from autosorter.app.main_window import MainWindow
 from autosorter.core.db import Database
 from autosorter.core.export import export_library
 from autosorter.core.export_worker import ExportWorker
@@ -182,3 +184,32 @@ def test_export_worker_survives_locked_file_and_releases_database(lib):
     assert errors == [] and results[0]["files_failed"] == 1
     assert lib.exported() == {"Alex/b.jpg": b"b"}
     (lib.data / "library.db").rename(lib.data / "moved.db")  # fails if a handle is still open
+
+
+@pytest.fixture
+def _app():
+    return QApplication.instance() or QApplication([])
+
+
+def test_hidden_people_are_not_exported_by_all_people(_app, tmp_path):
+    photos = tmp_path / "photos"
+    photos.mkdir()
+    with Database(photos / ".autosorter" / "library.db") as db:
+        ids = {}
+        for name in ("Mum", "Ex"):
+            src = photos / f"{name}.jpg"
+            src.write_bytes(name.encode())
+            image_id = db.upsert_image(str(src), 1, 1.0, status="processed")
+            db.update_thumb(image_id, str(src), 9, 9)
+            ids[name] = db.insert_person(name, None, name_is_user_set=1)
+            db.assign_face_to_person(db.insert_face(image_id, 0, 0, 9, 9, 0.9), ids[name])
+        db.refresh_person_face_counts(ids.values())
+
+    win = MainWindow()
+    win.set_photo_folder(photos)
+    win.collections_store.hide_person(ids["Ex"], "Ex", [])
+    win.navigate_to("export")
+    page = win._pages["export"]
+    page.refresh()
+    assert page._rb_all_people.isChecked()
+    assert page._selected_person_ids() == [ids["Mum"]]
