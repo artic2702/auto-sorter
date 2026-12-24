@@ -99,6 +99,10 @@ def is_image_file(path: str) -> bool:
     return ext.lower() in IMAGE_EXTENSIONS
 
 
+# New files are saved in groups: saving each one by itself takes 30 times longer.
+_SAVE_EVERY = 200
+
+
 # Directories to always skip during scanning.
 # These are either our own data folders or system folders that never contain user photos.
 SKIP_DIR_NAMES = frozenset({
@@ -154,6 +158,15 @@ def scan_folder(
     discovered_paths: set = set()  # Track all image paths found on disk (M6)
     unreadable_dirs: list = []
     skip = {os.path.normcase(os.path.abspath(d)) for d in skip_dirs}
+    unsaved: list = []  # (path, size, mtime) of new files
+
+    def save() -> None:
+        # Collected first and written in one go, so that the library is only locked for a moment
+        # and never while waiting for a slow drive.
+        with db.transaction():
+            for path, size, mtime in unsaved:
+                db.upsert_image(path=path, size=size, mtime=mtime)
+        unsaved.clear()
 
     # We use a manual stack instead of os.walk() for two reasons:
     # 1. We can check cancel_check between directories
@@ -223,12 +236,10 @@ def scan_folder(
                         skipped += 1
                     else:
                         # New or modified file → add to database
-                        db.upsert_image(
-                            path=entry.path,
-                            size=file_size,
-                            mtime=file_mtime,
-                        )
+                        unsaved.append((entry.path, file_size, file_mtime))
                         new += 1
+                        if len(unsaved) >= _SAVE_EVERY:
+                            save()
 
                 except OSError:
                     # File disappeared between scandir and stat, or is locked
@@ -238,6 +249,7 @@ def scan_folder(
                 if progress_callback:
                     progress_callback(found, new, skipped)
 
+    save()
     return ScanResult(
         found=found, new=new, skipped=skipped, errors=errors,
         discovered_paths=discovered_paths,

@@ -166,6 +166,7 @@ class PipelineWorker(QThread):
                 raise PhotoFolderUnavailableError(_FOLDER_UNAVAILABLE)
             cv2.setNumThreads(opencv_threads_for_mode(self._speed_mode))
             db = Database(self._data_folder / "library.db")
+            db.prefer_speed()
 
             summary = {
                 "files_found": 0,
@@ -244,12 +245,21 @@ class PipelineWorker(QThread):
         summary["files_requeued"] = db.requeue_failed_images(max_attempts=3)
 
         # Phase 1a: File discovery
+        last_shown = 0.0
+
+        def show_discovery(found: int, new: int, unchanged: int) -> None:
+            # Thousands of files per second: reporting each one would keep the window busy
+            nonlocal last_shown
+            if time.monotonic() - last_shown >= 0.1:
+                last_shown = time.monotonic()
+                self.progress.emit(
+                    found, found, f"Discovering: {found} files ({new} new, {unchanged} unchanged)"
+                )
+
         scan_result = scan_folder(
             root=self._photo_folder,
             db=db,
-            progress_callback=lambda f, n, s: self.progress.emit(
-                f, f, f"Discovering: {f} files ({n} new, {s} unchanged)"
-            ),
+            progress_callback=show_discovery,
             cancel_check=lambda: self._cancel,
             skip_dirs=(self._data_folder / "thumbs", self._data_folder / "face_thumbs"),
         )

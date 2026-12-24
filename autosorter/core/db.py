@@ -339,6 +339,15 @@ class Database:
                 _MIGRATIONS[target - 2](self._conn)
                 self._conn.execute(f"PRAGMA user_version = {target}")
 
+    def prefer_speed(self) -> None:
+        """
+        Do not wait for the disk after every change made through this connection.
+
+        For scanning only: after a power cut the last moments of a scan can be missing (never
+        damaged), and the next scan repeats them. The user's own edits use other connections.
+        """
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+
     def _commit(self) -> None:
         """Commit unless inside a transaction() block (the block commits at exit)."""
         if self._tx_depth == 0:
