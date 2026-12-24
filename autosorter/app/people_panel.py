@@ -165,23 +165,16 @@ def _merge_with_undo(data_folder: Path, src_id: int, target_id: int):
         labels = person_label_map(all_p)
         src_name = labels.get(src_id, src_p["display_name"] if src_p else "Person")
         dst_name = labels.get(target_id, dst_p["display_name"] if dst_p else "Person")
-        was_user_set = bool(src_p["name_is_user_set"]) if src_p else False
-        cover_fid = src_p["cover_face_id"] if src_p else None
-        face_ids = [f["id"] for f in db.get_faces_for_person(src_id)]
-        db.merge_persons(src_id, target_id)
+        merge = db.merge_persons(src_id, target_id)
+
+    if merge and merge["source"]["name_is_user_set"] and not merge["target"]["name_is_user_set"]:
+        # The typed name was kept, so what the user sees is the unnamed person joining the named one
+        src_name, dst_name = dst_name, src_name
 
     def _undo() -> None:
-        if not face_ids:
-            return
-        with Database(data_folder / "library.db") as db:
-            new_pid = db.create_person_for_face(
-                face_ids[0], src_name if was_user_set else None
-            )
-            for fid in face_ids[1:]:
-                db.reassign_face(fid, new_pid)
-            if cover_fid and cover_fid in face_ids:
-                db.update_person_cover(new_pid, cover_fid)
-            db.refresh_person_face_counts([new_pid, target_id])
+        if merge:
+            with Database(data_folder / "library.db") as db:
+                db.undo_merge(merge)
 
     return src_name, dst_name, _undo
 

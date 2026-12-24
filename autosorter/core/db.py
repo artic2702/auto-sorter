@@ -1120,29 +1120,69 @@ class Database:
             return
         self.update_person_cover(person["id"], faces[0]["id"])
 
-    def merge_persons(self, source_person_id: int, target_person_id: int) -> None:
+    def merge_persons(self, source_person_id: int, target_person_id: int) -> Optional[dict]:
         """
         Merge source person into target person (1-click merge).
 
         - Moves all faces from source to target with assign_source = 'user'
+        - Keeps a name the user typed: if only the source has one, the target takes it
         - Deletes source person
         - Recomputes target person's centroid, count, and cover face
+
+        Returns what undo_merge() needs to restore the previous state (None if nothing was done).
         """
         if source_person_id == target_person_id:
-            return
+            return None
 
-        self._conn.execute(
-            """
-            UPDATE faces
-            SET person_id = ?, assign_source = 'user', assign_conf = 1.0
-            WHERE person_id = ?
-            """,
-            (target_person_id, source_person_id),
-        )
-        self._conn.execute("DELETE FROM persons WHERE id = ?", (source_person_id,))
-        self._commit()
+        with self.transaction(immediate=True):
+            source = self.get_person_by_id(source_person_id)
+            target = self.get_person_by_id(target_person_id)
+            if source is None or target is None:
+                return None
+            faces = self._conn.execute(
+                "SELECT id, assign_source, assign_conf FROM faces WHERE person_id = ?",
+                (source_person_id,),
+            ).fetchall()
 
-        self.recompute_person_centroid(target_person_id)
+            self._conn.execute(
+                """
+                UPDATE faces
+                SET person_id = ?, assign_source = 'user', assign_conf = 1.0
+                WHERE person_id = ?
+                """,
+                (target_person_id, source_person_id),
+            )
+            if source["name_is_user_set"] and not target["name_is_user_set"]:
+                self.rename_person(target_person_id, source["display_name"])
+            self._conn.execute("DELETE FROM persons WHERE id = ?", (source_person_id,))
+            self.recompute_person_centroid(target_person_id)
+        return {
+            "source": dict(source),
+            "target": dict(target),
+            "faces": [(f["assign_source"], f["assign_conf"], f["id"]) for f in faces],
+        }
+
+    def undo_merge(self, merge: dict) -> None:
+        """Reverse merge_persons(). Faces and names the user changed since then are left alone."""
+        source, target = merge["source"], merge["target"]
+        with self.transaction(immediate=True):
+            self._conn.execute(
+                f"INSERT INTO persons ({', '.join(source)}) VALUES ({', '.join('?' * len(source))})",
+                tuple(source.values()),
+            )
+            self._conn.executemany(
+                "UPDATE faces SET person_id = ?, assign_source = ?, assign_conf = ? "
+                "WHERE id = ? AND person_id = ?",
+                [(source["id"], src, conf, fid, target["id"]) for src, conf, fid in merge["faces"]],
+            )
+            if source["name_is_user_set"] and not target["name_is_user_set"]:
+                self._conn.execute(
+                    "UPDATE persons SET display_name = ?, name_is_user_set = 0 "
+                    "WHERE id = ? AND display_name = ?",
+                    (target["display_name"], target["id"], source["display_name"]),
+                )
+            self.recompute_person_centroid(source["id"])
+            self.recompute_person_centroid(target["id"])
 
     def delete_person(self, person_id: int) -> None:
         """
