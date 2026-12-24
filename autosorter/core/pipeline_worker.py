@@ -235,7 +235,9 @@ class PipelineWorker(QThread):
         if self._cancel:
             return
 
-        # Phase 1b: Mark missing files (deleted from disk since last scan)
+        # Phase 1b: Mark missing files (deleted from disk since last scan), and bring back
+        # files that were missing but are on disk again
+        db.restore_found_images(scan_result.discovered_paths)
         missing_count = db.mark_missing_images(scan_result.discovered_paths)
         summary["files_missing"] = missing_count
 

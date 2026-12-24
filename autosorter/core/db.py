@@ -1289,6 +1289,26 @@ class Database:
 
         return missing_count
 
+    def restore_found_images(self, known_paths: set) -> int:
+        """
+        Bring back 'missing' images whose file is on disk again, unchanged. Returns count.
+
+        The counterpart of mark_missing_images. Faces and names were kept while the photo was
+        missing, so it only needs its status back ('pending' if it never got a thumbnail).
+        """
+        rows = self._conn.execute(
+            "SELECT id, path FROM images WHERE status = 'missing'"
+        ).fetchall()
+        found = [(row["id"],) for row in rows if row["path"] in known_paths]
+        if found:
+            self._conn.executemany(
+                "UPDATE images SET status = CASE WHEN thumb_path IS NULL "
+                "THEN 'pending' ELSE 'processed' END WHERE id = ?",
+                found,
+            )
+            self._commit()
+        return len(found)
+
     def reattach_by_hash(self, sha256: str, new_path: str) -> Optional[int]:
         """
         Reattach a moved/renamed file by matching its SHA-256 hash.
