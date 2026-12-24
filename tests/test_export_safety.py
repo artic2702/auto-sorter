@@ -203,7 +203,8 @@ def test_hidden_people_are_not_exported_by_all_people(_app, tmp_path):
             db.update_thumb(image_id, str(src), 9, 9)
             ids[name] = db.insert_person(name, None, name_is_user_set=1)
             db.assign_face_to_person(db.insert_face(image_id, 0, 0, 9, 9, 0.9), ids[name])
-        db.refresh_person_face_counts(ids.values())
+        for person_id in ids.values():
+            db.recompute_person_centroid(person_id)
 
     win = MainWindow()
     win.set_photo_folder(photos)

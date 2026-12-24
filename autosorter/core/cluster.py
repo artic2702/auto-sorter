@@ -1,5 +1,5 @@
 """
-Upkeep of people after clustering: cover photos, and re-checking who a face belongs to.
+Upkeep of people after clustering: re-checking who a face belongs to.
 
 Grouping faces into people is done in graph_cluster.py.
 """
@@ -12,19 +12,6 @@ import numpy as np
 
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
-
-
-def pick_cover_faces(db: Database) -> None:
-    """
-    For each person, set the cover face to the highest-quality face (or keep the user's pick).
-
-    Called after clustering is complete. The cover face is the thumbnail
-    displayed on the person card in the People panel.
-    """
-    for person in db.get_all_persons():
-        faces = db.get_faces_for_person(person["id"])
-        if faces:
-            db.refresh_person_cover(person, faces)
 
 
 def clean_up_person_album(
@@ -130,27 +117,8 @@ def clean_up_person_album(
                 moved_counts[person_names[best_pid]] += 1
                 affected_pids.add(best_pid)
 
-        # Recompute mathematical centroids and face counts for every person that was modified
         for pid in affected_pids:
-            p_faces = db.get_faces_for_person(pid)
-            if not p_faces:
-                # If an auto-created person lost all its faces and is now empty, delete it
-                p = db.get_person_by_id(pid)
-                if p and p["name_is_user_set"] == 0:
-                    db.delete_person(pid)
-                continue
-
-            # Re-average all remaining valid face embeddings
-            valid_embs = [FaceRecognizer.bytes_to_embedding(f["embedding"]) for f in p_faces if f["embedding"]]
-            if valid_embs:
-                new_c = np.mean(valid_embs, axis=0)
-                norm = np.linalg.norm(new_c)
-                new_c /= (norm if norm > 1e-9 else 1.0)
-                new_c_bytes = FaceRecognizer.embedding_to_bytes(new_c)
-                db.update_person_centroid(pid, new_c_bytes, face_count=len(p_faces))
-
-        # Re-pick highest quality cover faces for all cards
-        pick_cover_faces(db)
+            db.recompute_person_centroid(pid)
 
     return dict(moved_counts)
 
@@ -231,7 +199,5 @@ def recheck_unassigned_faces(
                     moved_counts[pid] += 1
             for pid in moved_counts:
                 db.recompute_person_centroid(pid)
-            if moved_counts:
-                pick_cover_faces(db)
 
     return dict(moved_counts)

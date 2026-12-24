@@ -22,7 +22,6 @@ from collections import Counter, defaultdict
 from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 
-from autosorter.core.cluster import pick_cover_faces
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
 
@@ -709,7 +708,6 @@ def run_graph_clustering(
                 m = np.stack([FaceRecognizer.bytes_to_embedding(r["embedding"]) for r in rows_p]).mean(axis=0)
                 m /= (np.linalg.norm(m) or 1.0)
                 prot[pid] = (m, {r["image_id"] for r in rows_p})
-        touched = set()
 
         for _pid_idx, members in final_person_to_faces.items():
             members = [i for i in members if is_free[i]]
@@ -730,23 +728,17 @@ def run_graph_clustering(
 
             if best_pid is not None:
                 target = best_pid
-                touched.add(target)
                 # Record these photos on the protected person so a later cluster or leftover
                 # face from the same photo cannot also attach to it (co-occurrence firewall).
                 prot[best_pid][1].update(cluster_imgs)
             elif old_pid := _continued_person(member_face_ids, old_person_of, old_groups):
                 target = old_pid
                 kept_pids.add(target)
-                db.update_person_centroid(
-                    target, FaceRecognizer.embedding_to_bytes(centroid), len(members)
-                )
             else:
                 person_number = db.get_next_person_number()
                 target = db.insert_person(
                     display_name=f"Person {person_number}",
-                    centroid_bytes=FaceRecognizer.embedding_to_bytes(centroid),
-                    face_count=len(members),
-                    cover_face_id=int(member_face_ids[0]),
+                    centroid_bytes=None,  # worked out below, from the stored faces
                 )
                 kept_pids.add(target)
             db.assign_faces_auto(member_face_ids, target, 1.0)
@@ -772,13 +764,8 @@ def run_graph_clustering(
             sim, pid = sims[0]
             db.assign_faces_auto([face_ids[idx]], pid, sim)
             prot[pid][1].add(img)
-            touched.add(pid)
 
-        for pid in touched:
+        for pid in protected_pids | kept_pids:
             db.recompute_person_centroid(pid)
-        db.refresh_person_face_counts(protected_pids)
-
-        # Update cover faces for all persons to the highest quality photo
-        pick_cover_faces(db)
 
     return report

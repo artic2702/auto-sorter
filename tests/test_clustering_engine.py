@@ -4,7 +4,6 @@ from pathlib import Path
 
 import numpy as np
 
-from autosorter.core.cluster import pick_cover_faces
 from autosorter.core.db import Database
 from autosorter.core.face_embed import FaceRecognizer
 
@@ -195,7 +194,7 @@ class TestPersonsTable:
 # ──────────────────────────────────────────────────────────
 
 class TestCoverFace:
-    """Tests for pick_cover_faces."""
+    """Tests for the automatic choice of the cover face."""
 
     def test_cover_face_is_highest_quality(self, tmp_path: Path):
         """Cover face should be the highest-quality face."""
@@ -217,8 +216,43 @@ class TestCoverFace:
         db.assign_face_to_person(f_high, pid, "auto", 0.7)
         db.assign_face_to_person(f_mid, pid, "auto", 0.6)
 
-        pick_cover_faces(db)
+        db.recompute_person_centroid(pid)
 
         person = db.get_person_by_id(pid)
         assert person["cover_face_id"] == f_high  # highest quality
         db.close()
+
+
+def test_a_person_has_the_same_centroid_whoever_calculated_it(tmp_path: Path):
+    """Grouping, rechecking an album and manual edits must agree, or matching would depend on
+    which of them ran last."""
+    from autosorter.core.cluster import clean_up_person_album
+    from autosorter.core.graph_cluster import run_graph_clustering
+
+    rng = np.random.default_rng(3)
+    with Database(tmp_path / "test.db") as db:
+        bases = [_make_embedding(1), _make_embedding(2)]
+        for k in range(16):
+            image_id = db.upsert_image(f"{k}.jpg", 100, 1.0, status="processed")
+            emb = bases[k % 2] + rng.normal(0, 0.04, 128)
+            face = db.insert_face(image_id, 0, 0, 9, 9, 0.9, quality=float(rng.uniform(0.2, 1)))
+            db.update_embedding(
+                face, FaceRecognizer.embedding_to_bytes((emb / np.linalg.norm(emb)).astype(np.float32))
+            )
+
+        def centroids():
+            return {p["id"]: p["centroid"] for p in db.get_all_persons()}
+
+        def recalculated():
+            for pid in centroids():
+                db.recompute_person_centroid(pid)
+            return centroids()
+
+        run_graph_clustering(db)
+        grouped = centroids()
+        assert len(grouped) == 2 and grouped == recalculated()
+
+        moved, to = grouped
+        db.assign_face_to_person(db.get_faces_for_person(moved)[0]["id"], to)  # misfiled
+        assert clean_up_person_album(db, to)
+        assert centroids() == recalculated() == grouped

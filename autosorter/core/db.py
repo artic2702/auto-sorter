@@ -1114,6 +1114,8 @@ class Database:
         """
         Recompute a person's weighted centroid, face count, and cover face.
 
+        This is the only place that works them out, so a person always matches the same way.
+
         Called whenever faces are added, removed, or merged into this person.
         Uses quality-weighted averaging of all assigned faces.
         If no faces remain, deletes the empty person.
@@ -1625,14 +1627,6 @@ class Database:
                 f"WHERE id IN ({marks})",
                 [person_id, confidence] + chunk,
             )
-        self._commit()
-
-    def refresh_person_face_counts(self, person_ids) -> None:
-        self._conn.execute(
-            "UPDATE persons SET face_count = (SELECT COUNT(*) FROM faces "
-            "WHERE faces.person_id = persons.id AND faces.det_score > 0) "
-            f"WHERE id IN ({self._id_list(person_ids)})"
-        )
         self._commit()
 
     def clear_orphaned_person_ids(self) -> None:
