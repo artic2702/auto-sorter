@@ -492,7 +492,11 @@ def test_albums_unassigned_recheck_and_multi_select_shift(tmp_path):
     # Recheck matches u_match -> Alice
     with patch("PySide6.QtWidgets.QMessageBox.information"):
         albums_page._on_recheck_unknown_clicked()
-    app.processEvents()
+        assert albums_page._detail_recheck_btn.isEnabled() is False
+        assert win._has_running_workers()  # closing the window waits for it
+        while albums_page._recheck_worker is not None:
+            app.processEvents()
+    assert albums_page._detail_recheck_btn.isEnabled() is True
     assert albums_page._detail_face_view.model().rowCount() == 3
 
     with Database(data_dir / "library.db") as db:

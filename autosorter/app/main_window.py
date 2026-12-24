@@ -1239,6 +1239,9 @@ class MainWindow(QMainWindow):
             page = self._pages.get(key)
             if page is not None:
                 candidates.append(getattr(page, "_export_worker", None))
+        albums = self._pages.get("albums")
+        if albums is not None:
+            candidates.append(getattr(albums, "_recheck_worker", None))
         return any(w is not None and isValid(w) and w.isRunning() for w in candidates)
 
     def _check_deferred_close(self) -> None:
@@ -1275,7 +1278,7 @@ class MainWindow(QMainWindow):
             # abort), and we never terminate threads. So keep the window open, poll, and
             # close automatically as soon as every worker has really finished.
             self._closing_pending = True
-            self.show_toast("Finishing the current file before closing...", duration_ms=8000)
+            self.show_toast("Finishing the current task before closing...", duration_ms=8000)
             self._close_poll_timer.start()
             event.ignore()
             return

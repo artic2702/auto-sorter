@@ -539,66 +539,63 @@ def recheck_unassigned_faces(
             return {}
 
         labels = person_label_map(db.get_all_persons())
-        person_centroids: Dict[int, Any] = {}
-        person_members: Dict[int, List[Any]] = {}
-        person_images: Dict[int, set] = {}
+        person_ids = [int(p["id"]) for p in persons]
+        centroids = np.stack([FaceRecognizer.bytes_to_embedding(p["centroid"]) for p in persons])
+        person_members: Dict[int, Any] = {}  # person id -> one embedding per row
+        people_in_image: Dict[int, List[int]] = defaultdict(list)  # image id -> rows in centroids
 
-        for p in persons:
-            pid = int(p["id"])
-            c = FaceRecognizer.bytes_to_embedding(p["centroid"])
-            person_centroids[pid] = c
+        for row, pid in enumerate(person_ids):
             p_faces = db.get_faces_for_person(pid)
             members = [
                 FaceRecognizer.bytes_to_embedding(f["embedding"])
                 for f in p_faces
                 if f["embedding"] is not None
             ]
-            person_members[pid] = members if members else [c]
-            person_images[pid] = {int(f["image_id"]) for f in p_faces}
+            person_members[pid] = np.stack(members) if members else centroids[row:row + 1]
+            for f in p_faces:
+                people_in_image[int(f["image_id"])].append(row)
 
+        matches: List[tuple[int, int, float]] = []  # (face id, person id, similarity)
+        for face in unknown_faces:
+            if not face["embedding"] or face["assign_source"] == "user":
+                continue
+            emb = FaceRecognizer.bytes_to_embedding(face["embedding"])
+            img_id = int(face["image_id"])
+
+            sims = centroids @ emb
+            sims[people_in_image[img_id]] = -np.inf  # nobody is in the same photo twice
+            best = int(np.argmax(sims))
+            best_sim, best_pid = float(sims[best]), person_ids[best]
+            if best_sim < min(min_sim, strong_sim):
+                continue  # also when everybody is already in this photo
+            sims[best] = -np.inf
+            second_sim = max(float(sims.max()), -1.0)
+
+            member_sims = person_members[best_pid] @ emb
+            top_avg = float(np.sort(member_sims)[-top_k:].mean())
+
+            is_strong = best_sim >= strong_sim and top_avg >= min_top_k
+            is_good = (
+                best_sim >= min_sim
+                and top_avg >= min_top_k
+                and (best_sim - second_sim) >= min_margin
+            )
+            if not (is_strong or is_good):
+                continue
+
+            matches.append((int(face["id"]), best_pid, best_sim))
+            people_in_image[img_id].append(best)
+            person_members[best_pid] = np.vstack([person_members[best_pid], emb])
+
+        # Matching can take a while and the user may be editing meanwhile, so the library is only
+        # locked now, and matches that no longer apply are dropped.
         moved_counts: Dict[str, int] = defaultdict(int)
         affected_pids: set[int] = set()
-
-        with db.transaction():
-            for face in unknown_faces:
-                if not face["embedding"] or face["assign_source"] == "user":
-                    continue
-                emb = FaceRecognizer.bytes_to_embedding(face["embedding"])
-                img_id = int(face["image_id"])
-
-                candidates: List[tuple[float, int]] = []
-                for pid, centroid in person_centroids.items():
-                    if img_id in person_images[pid]:
-                        continue
-                    candidates.append((float(emb @ centroid), pid))
-                if not candidates:
-                    continue
-
-                candidates.sort(key=lambda item: item[0], reverse=True)
-                best_sim, best_pid = candidates[0]
-                second_sim = candidates[1][0] if len(candidates) > 1 else -1.0
-
-                member_sims = sorted(
-                    (float(m @ emb) for m in person_members[best_pid]),
-                    reverse=True,
-                )[:top_k]
-                top_avg = float(np.mean(member_sims)) if member_sims else best_sim
-
-                is_strong = best_sim >= strong_sim and top_avg >= min_top_k
-                is_good = (
-                    best_sim >= min_sim
-                    and top_avg >= min_top_k
-                    and (best_sim - second_sim) >= min_margin
-                )
-                if not (is_strong or is_good):
-                    continue
-
-                db.assign_face_to_person(face["id"], best_pid, source="auto", confidence=best_sim)
-                person_images[best_pid].add(img_id)
-                person_members[best_pid].append(emb)
-                moved_counts[labels.get(best_pid, "Person")] += 1
-                affected_pids.add(best_pid)
-
+        with db.transaction(immediate=True):
+            for face_id, pid, similarity in matches:
+                if db.assign_if_still_unassigned(face_id, pid, similarity):
+                    moved_counts[labels.get(pid, "Person")] += 1
+                    affected_pids.add(pid)
             for pid in affected_pids:
                 db.recompute_person_centroid(pid)
             if affected_pids:

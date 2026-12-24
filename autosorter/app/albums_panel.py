@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt, Signal
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt, QThread, Signal
 from PySide6.QtGui import QPainter, QPainterPath, QPixmap, QPixmapCache
 from PySide6.QtWidgets import (
     QDialog,
@@ -49,6 +49,21 @@ log = logging.getLogger(__name__)
 _ALBUM_TILE_W = 172
 _ALBUM_THUMB_W = 160
 _ALBUM_THUMB_H = 120
+
+
+class _RecheckWorker(QThread):
+    """Matches unassigned faces in the background. summary stays None if that failed."""
+
+    def __init__(self, data_folder: Path) -> None:
+        super().__init__()
+        self.data_folder = data_folder
+        self.summary: Optional[Dict[str, int]] = None
+
+    def run(self) -> None:
+        try:
+            self.summary = recheck_unassigned_faces(self.data_folder)
+        except Exception:
+            log.exception("Recheck of unassigned faces failed")
 
 
 # ======================================================================
@@ -276,6 +291,7 @@ class AlbumsPanel(QWidget):
         self._detail_kind: str = ""
         self._detail_key: str = ""
         self._detail_rows: List[Any] = []
+        self._recheck_worker: Optional[_RecheckWorker] = None
         self._last_cols = 0
 
         self._build_ui()
@@ -720,7 +736,7 @@ class AlbumsPanel(QWidget):
         self._detail_select_btn.setVisible(is_face)
         self._detail_select_btn.setEnabled(n > 0)
         self._detail_recheck_btn.setVisible(is_face)
-        self._detail_recheck_btn.setEnabled(n > 0)
+        self._detail_recheck_btn.setEnabled(n > 0 and self._recheck_worker is None)
 
         if is_face and n > 0:
             self._detail_empty.setVisible(False)
@@ -951,9 +967,37 @@ class AlbumsPanel(QWidget):
                 self._mw.show_toast(f"Permanently removed {removed} {noun}.")
 
     def _on_recheck_unknown_clicked(self) -> None:
-        if self._data_folder is None:
+        if self._data_folder is None or self._recheck_worker is not None:
             return
-        summary = recheck_unassigned_faces(self._data_folder)
+        self._detail_recheck_btn.setEnabled(False)
+        self._detail_recheck_btn.setText("Checking...")
+        self._recheck_worker = _RecheckWorker(self._data_folder)
+        self._recheck_worker.finished.connect(self._on_recheck_finished)
+        self._recheck_worker.start()
+
+    def _on_recheck_finished(self) -> None:
+        worker, self._recheck_worker = self._recheck_worker, None
+        worker.wait()
+        worker.deleteLater()
+        self._detail_recheck_btn.setText("Recheck")
+        self._detail_recheck_btn.setEnabled(True)
+        if worker.data_folder != self._data_folder:
+            return  # another library was opened meanwhile
+
+        summary = worker.summary
+        if summary is None:
+            if self._mw:
+                self._mw.show_toast("Could not recheck faces. Please try again.", kind="error")
+            return
+        if summary and self._mw:
+            self._mw._update_library_summary()
+        watching = self.isVisible() and self._stack.currentIndex() == 1
+        if not watching or (self._detail_kind, self._detail_key) != ("smart", "unknown"):
+            # Don't interrupt whatever the user is doing now
+            if summary and self._mw:
+                n = sum(summary.values())
+                self._mw.show_toast(f"Matched {n:,} unassigned face{'' if n == 1 else 's'}.")
+            return
         if not summary:
             QMessageBox.information(
                 self,
@@ -962,8 +1006,6 @@ class AlbumsPanel(QWidget):
             )
             return
         self._open_album("smart", "unknown")
-        if self._mw:
-            self._mw._update_library_summary()
         lines = [
             f"Moved {cnt} face{'s' if cnt != 1 else ''} to {name}"
             for name, cnt in summary.items()

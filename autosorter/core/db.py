@@ -1002,6 +1002,29 @@ class Database:
         )
         self._commit()
 
+    def assign_if_still_unassigned(self, face_id: int, person_id: int, confidence: float) -> bool:
+        """
+        Store an automatic match that was worked out earlier, unless it no longer applies.
+
+        Returns False, changing nothing, if the face was assigned, removed or rejected by the user
+        since then, or if the person is gone or already in this photo.
+        """
+        changed = self._conn.execute(
+            """
+            UPDATE faces SET person_id = :person, assign_source = 'auto', assign_conf = :conf
+            WHERE id = :face AND person_id IS NULL AND assign_source IS NOT 'user'
+              AND EXISTS (SELECT 1 FROM persons WHERE id = :person)
+              AND NOT EXISTS (
+                  SELECT 1 FROM faces other
+                  -- '+' makes SQLite look through this photo's faces, not all of the person's
+                  WHERE other.image_id = faces.image_id AND +other.person_id = :person
+              )
+            """,
+            {"face": face_id, "person": person_id, "conf": confidence},
+        ).rowcount
+        self._commit()
+        return changed > 0
+
     def get_all_persons(self) -> list:
         """
         Get all visible, non-merged persons, ordered by face count (most first).
